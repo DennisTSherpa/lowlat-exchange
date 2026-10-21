@@ -76,6 +76,12 @@ target_link_libraries(load_client PRIVATE exchange)
 # --- Python module -----------------------------------------------------------
 # Sanitizer builds skip it: a sanitized module can't be loaded by a normal Python.
 if(EXCHANGE_PYTHON AND NOT EXCHANGE_SANITIZE)
+  # Build the module for the same `python3` you run from the terminal (the
+  # first one on PATH). Otherwise CMake picks the newest Python it can find,
+  # and if that's a different one, `import exchange_py` fails.
+  # Override with -DPYTHON_EXECUTABLE=/path/to/python3.
+  find_program(PYTHON_EXECUTABLE NAMES python3 python)
+  message(STATUS "Building exchange_py for ${PYTHON_EXECUTABLE}")
   FetchContent_Declare(pybind11
     URL https://github.com/pybind/pybind11/archive/refs/tags/v2.13.6.tar.gz
     DOWNLOAD_EXTRACT_TIMESTAMP TRUE)

@@ -18,7 +18,13 @@ The rule for this project is **simplest version first**. Each part starts with p
 
 ## Build and test
 
-You need a Linux machine with CMake 3.20+, Ninja, GCC 12+ or Clang 15+, and Python 3.9+ with its development headers (`python3-dev` on Ubuntu).
+You need CMake 3.20+, Ninja, a C++20 compiler (GCC 12+ or Clang 15+), and Python 3.9+ with its development headers.
+
+- **Ubuntu / Debian:** `sudo apt install git cmake ninja-build g++ python3 python3-dev`
+- **macOS:** `xcode-select --install`, then `brew install cmake ninja`
+- **Windows:** use WSL (Ubuntu) and follow the Ubuntu line.
+
+The Python module is built for whichever `python3` your terminal runs (`which python3`). If you later run the Python commands with a different Python, you'll get `No module named 'exchange_py'`. In that case, delete `build/` and build again.
 
 ```bash
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
