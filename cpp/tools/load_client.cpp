@@ -2,7 +2,11 @@
 // at a time, and measures the round trip of each: from just before the
 // request is written to the socket until its response has been read.
 //
-//   ./load_client [port] [number_of_requests]
+//   ./load_client [--busy-poll] [port] [number_of_requests]
+//
+// --busy-poll makes the client spin while it waits for each response
+// instead of sleeping in read(). Start the server with --busy-poll too to
+// remove the sleep/wake-up cost on both sides.
 //
 // This is end-to-end latency: client socket write, kernel loopback, server
 // read, matching, server write, client read.
@@ -12,6 +16,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <exception>
+#include <string>
 #include <vector>
 
 #include "../bench/workload.hpp"
@@ -29,11 +34,17 @@ long long percentile(const std::vector<long long>& sorted, double p) {
 }  // namespace
 
 int main(int argc, char** argv) {
-    auto port = static_cast<std::uint16_t>(argc > 1 ? std::atoi(argv[1]) : 9000);
-    std::size_t count = argc > 2 ? std::strtoull(argv[2], nullptr, 10) : 100'000;
+    bool busy_poll = false;
+    std::vector<std::string> args;  // the positional arguments
+    for (int i = 1; i < argc; ++i) {
+        if (std::string(argv[i]) == "--busy-poll") busy_poll = true;
+        else args.emplace_back(argv[i]);
+    }
+    auto port = static_cast<std::uint16_t>(args.size() > 0 ? std::atoi(args[0].c_str()) : 9000);
+    std::size_t count = args.size() > 1 ? std::strtoull(args[1].c_str(), nullptr, 10) : 100'000;
 
     try {
-        TcpClient client("127.0.0.1", port);
+        TcpClient client("127.0.0.1", port, busy_poll);
         std::vector<long long> nanos;
         nanos.reserve(count);
         std::size_t accepted = 0;
@@ -52,6 +63,7 @@ int main(int argc, char** argv) {
         }
 
         std::sort(nanos.begin(), nanos.end());
+        std::printf("client mode: %s\n", busy_poll ? "busy-poll" : "blocking");
         std::printf("requests: %zu  accepted: %zu  trades: %zu\n\n", nanos.size(), accepted, trades);
         std::printf("| p50 | p90 | p99 | p99.9 | max |\n");
         std::printf("|-----|-----|-----|-------|-----|\n");

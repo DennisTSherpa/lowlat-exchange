@@ -55,6 +55,14 @@ jobs:
           sleep 1  # let the server flush its log after the client disconnects
           kill $SERVER_PID
           ./build/replay_session server.bin
+      - name: TCP end-to-end run with busy-polling
+        if: matrix.name == 'Release (GCC)'
+        run: |
+          ./build/exchange_server --busy-poll 9001 &
+          SERVER_PID=$!
+          sleep 1
+          ./build/load_client --busy-poll 9001 50000
+          kill $SERVER_PID
       - name: Python tests
         if: matrix.name != 'Sanitizers (ASan + UBSan)'
         run: PYTHONPATH=build/python python -m unittest discover -s python/tests -v

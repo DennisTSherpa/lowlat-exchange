@@ -15,10 +15,16 @@ namespace exchange {
 //     response, then read the next request.
 // TCP_NODELAY is set so small responses go out immediately instead of
 // being held back to be combined with later data (Nagle's algorithm).
+//
+// Busy-poll mode (busy_poll = true): the connected socket is made
+// non-blocking, and instead of sleeping inside read() until data arrives,
+// the thread asks the socket again and again in a tight loop. This skips
+// the cost of the kernel putting the thread to sleep and waking it up
+// for every message, at the price of keeping one CPU core 100% busy.
 class TcpServer {
 public:
     // Listens on 127.0.0.1:port. Pass port 0 to let the OS pick a free port.
-    explicit TcpServer(std::uint16_t port);
+    explicit TcpServer(std::uint16_t port, bool busy_poll = false);
     ~TcpServer();
 
     TcpServer(const TcpServer&) = delete;
@@ -33,6 +39,7 @@ public:
 private:
     int listen_fd_ = -1;
     std::uint16_t port_ = 0;
+    bool busy_poll_ = false;
 };
 
 // Applies one request to the engine and builds the response. Kept separate
@@ -41,7 +48,9 @@ wire::Response handle_request(MatchingEngine& engine, const Event& request);
 
 class TcpClient {
 public:
-    TcpClient(const std::string& host, std::uint16_t port);
+    // busy_poll: spin on a non-blocking socket while waiting for the
+    // response, instead of sleeping in read(). See TcpServer.
+    TcpClient(const std::string& host, std::uint16_t port, bool busy_poll = false);
     ~TcpClient();
 
     TcpClient(const TcpClient&) = delete;

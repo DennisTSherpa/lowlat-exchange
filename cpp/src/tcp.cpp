@@ -1,6 +1,7 @@
 #include "exchange/tcp.hpp"
 
 #include <arpa/inet.h>
+#include <fcntl.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <sys/socket.h>
@@ -23,6 +24,11 @@ namespace {
 // `size` bytes have been read or written.
 // read_exact returns false if the other side closed the connection cleanly
 // before the message started.
+//
+// The same loops serve both modes. On a blocking socket, read() sleeps until
+// data arrives. On a non-blocking (busy-poll) socket, read() returns at once
+// with EAGAIN when there is nothing yet, and we simply try again: that retry
+// loop is the busy-poll.
 bool read_exact(int fd, std::uint8_t* data, std::size_t size) {
     std::size_t done = 0;
     while (done < size) {
@@ -32,7 +38,7 @@ bool read_exact(int fd, std::uint8_t* data, std::size_t size) {
             throw std::runtime_error("connection closed in the middle of a message");
         }
         if (n < 0) {
-            if (errno == EINTR) continue;
+            if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
             fail("read");
         }
         done += static_cast<std::size_t>(n);
@@ -45,7 +51,7 @@ void write_exact(int fd, const std::uint8_t* data, std::size_t size) {
     while (done < size) {
         ssize_t n = ::write(fd, data + done, size - done);
         if (n < 0) {
-            if (errno == EINTR) continue;
+            if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
             fail("write");
         }
         done += static_cast<std::size_t>(n);
@@ -55,6 +61,13 @@ void write_exact(int fd, const std::uint8_t* data, std::size_t size) {
 void set_no_delay(int fd) {
     int on = 1;
     if (::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &on, sizeof(on)) < 0) fail("setsockopt");
+}
+
+// After this, read() and write() never sleep: they return -1 with errno set
+// to EAGAIN when they can't make progress right now.
+void set_non_blocking(int fd) {
+    int flags = ::fcntl(fd, F_GETFL, 0);
+    if (flags < 0 || ::fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0) fail("fcntl");
 }
 
 }  // namespace
@@ -85,7 +98,7 @@ wire::Response handle_request(MatchingEngine& engine, const Event& request) {
     return response;
 }
 
-TcpServer::TcpServer(std::uint16_t port) {
+TcpServer::TcpServer(std::uint16_t port, bool busy_poll) : busy_poll_(busy_poll) {
     listen_fd_ = ::socket(AF_INET, SOCK_STREAM, 0);
     if (listen_fd_ < 0) fail("socket");
 
@@ -118,7 +131,14 @@ TcpServer::~TcpServer() {
 std::size_t TcpServer::serve_one_client(MatchingEngine& engine) {
     int client = ::accept(listen_fd_, nullptr, nullptr);
     if (client < 0) fail("accept");
-    set_no_delay(client);
+    // Waiting for a client to connect still blocks; only the message loop spins.
+    try {
+        set_no_delay(client);
+        if (busy_poll_) set_non_blocking(client);
+    } catch (...) {
+        ::close(client);
+        throw;
+    }
 
     std::size_t handled = 0;
     try {
@@ -137,7 +157,7 @@ std::size_t TcpServer::serve_one_client(MatchingEngine& engine) {
     return handled;
 }
 
-TcpClient::TcpClient(const std::string& host, std::uint16_t port) {
+TcpClient::TcpClient(const std::string& host, std::uint16_t port, bool busy_poll) {
     fd_ = ::socket(AF_INET, SOCK_STREAM, 0);
     if (fd_ < 0) fail("socket");
 
@@ -152,7 +172,13 @@ TcpClient::TcpClient(const std::string& host, std::uint16_t port) {
         ::close(fd_);
         fail("connect");
     }
-    set_no_delay(fd_);
+    try {
+        set_no_delay(fd_);
+        if (busy_poll) set_non_blocking(fd_);
+    } catch (...) {
+        ::close(fd_);
+        throw;
+    }
 }
 
 TcpClient::~TcpClient() {

@@ -13,9 +13,34 @@ cmake --build build
 # end to end over TCP (two terminals)
 ./build/exchange_server 9000
 ./build/load_client 9000 200000
+
+# the same, with both sides busy-polling
+./build/exchange_server --busy-poll 9000
+./build/load_client --busy-poll 9000 200000
 ```
 
 The workload is fixed by a random seed (see `cpp/bench/workload.hpp`). It is about 70% new limit orders within ±50 ticks of a mid price and 30% cancels of recent orders. Roughly half the orders trade.
+
+## Busy-poll order entry (improvement, 2026-12-17)
+
+**Same machine** (4-vCPU shared cloud VM), loopback, same workload as milestone 3. Each mode was run three times with 100,000 requests; the table shows each mode's middle run by p50. Blocking (the old behavior) was rerun on the same day so the comparison is fair.
+
+| Server | Client | p50 | p90 | p99 | p99.9 | max |
+|--------|--------|-----|-----|-----|-------|-----|
+| blocking | blocking | 27.6 µs | 30.3 µs | 47.2 µs | 102 µs | 2.04 ms |
+| busy-poll | blocking | 17.3 µs | 18.5 µs | 32.8 µs | 54 µs | 1.73 ms |
+| blocking | busy-poll | 16.4 µs | 17.9 µs | 32.2 µs | 72 µs | 1.29 ms |
+| **busy-poll** | **busy-poll** | **7.6 µs** | **8.1 µs** | **21.0 µs** | **40 µs** | **0.76 ms** |
+
+All three busy-poll runs had a p50 between 6.5 and 7.7 µs; all three blocking runs were between 27.0 and 27.8 µs.
+
+### What these numbers say
+
+- **Busy-polling both sides makes the median round trip about 3.6x faster** (27.6 µs → 7.6 µs), and p99 more than 2x faster.
+- **Each side saves about the same amount** (~10 µs). That is the cost of one sleeping thread being woken up by the kernel and scheduled back onto a CPU. A round trip has two such wake-ups, one on each side, so removing both removes ~20 µs.
+- **What's left (~7 µs) is the system calls and the loopback network stack itself.** Getting below that needs kernel-bypass networking, which is out of scope here.
+- **The cost:** each busy-polling side keeps one CPU core at 100% even when no messages arrive. Real trading systems accept this and give each hot thread its own core. On a machine with fewer free cores than spinning threads, busy-polling gets *slower*, because spinning threads fight for the CPU.
+- **The max is still ~1 ms.** These outliers are the OS taking the CPU away for other work (other processes, interrupts). Pinning threads to reserved cores is the usual fix.
 
 ## Milestone 3: end to end over TCP
 
@@ -33,7 +58,7 @@ The workload is fixed by a random seed (see `cpp/bench/workload.hpp`). It is abo
 
 - **Matching is under 0.5% of the round trip.** The order book takes ~0.1 µs; the whole trip takes ~30 µs. Almost all of the time goes to the operating system: four system calls per round trip (two writes, two reads), and waking up a sleeping process each time a message arrives.
 - This is why real trading systems spend so much effort on the network path (busy-polling instead of sleeping, pinning threads to cores, and eventually kernel-bypass networking), and comparatively little on the book itself.
-- A simple next experiment is busy-polling. The receiver keeps checking the socket in a loop instead of sleeping in `read()`, which removes the wake-up cost at the price of one fully busy CPU core per side.
+- A simple next experiment is busy-polling. The receiver keeps checking the socket in a loop instead of sleeping in `read()`, which removes the wake-up cost at the price of one fully busy CPU core per side. (Done: see "Busy-poll order entry" above.)
 
 ## Milestone 2: no hash table resize during trading
 

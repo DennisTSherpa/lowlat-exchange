@@ -36,6 +36,7 @@ ctest --test-dir build --output-on-failure
 # end to end over TCP (two terminals)
 ./build/exchange_server 9000 server.bin
 ./build/load_client 9000 200000
+# add --busy-poll to both commands to spin instead of sleeping (faster, uses a full core each)
 ```
 
 GoogleTest, Google Benchmark and pybind11 are downloaded automatically the first time you run CMake.
@@ -102,6 +103,7 @@ load_client ──22-byte request──► exchange_server ──► MatchingEng
 - **The server** ([`tcp.cpp`](cpp/src/tcp.cpp)) uses plain blocking POSIX sockets and serves one client at a time. It reads a request, applies it, and sends exactly one response.
 - **TCP is a stream, not a list of messages.** One `read()` may return half a message, or one and a half. `read_exact` loops until a whole message has arrived. This is the most common bug in hand-written network code.
 - **`TCP_NODELAY`** turns off Nagle's algorithm, which would otherwise hold small messages back for a short while to batch them up.
+- **Busy-polling (`--busy-poll`)** removes the biggest cost left on the path. With a normal (blocking) socket, a thread waiting in `read()` is put to sleep, and when a message arrives the kernel has to wake it and schedule it back onto a CPU, which takes ~10 µs. With busy-polling the socket is made non-blocking (`O_NONBLOCK`), so `read()` returns straight away with `EAGAIN` when nothing has arrived, and the thread just calls it again in a loop. The thread never sleeps, so there's nothing to wake up. The price is one CPU core at 100% per spinning thread. In code it is one `fcntl` call plus treating `EAGAIN` as "try again" in `read_exact`/`write_exact`. Round trip: **~28 µs → ~7 µs** median ([numbers](BENCHMARKS.md#busy-poll-order-entry-improvement-2026-12-17)).
 - **Invalid requests are rejected:** unknown message types or sides, zero quantity, duplicate ids, and cancels of orders that aren't in the book.
 
 ## Python: simulator and market-making backtest
@@ -148,14 +150,14 @@ browser ──polls /api/state 4× a second──► server.py ──► simulat
 - **Unit tests** ([`order_book_test.cpp`](cpp/tests/order_book_test.cpp)) cover each rule on its own: priority, partial fills, sweeping several levels, and cancels.
 - **Randomized comparison** (limit orders, market orders and cancels) ([`random_compare_test.cpp`](cpp/tests/random_compare_test.cpp)): a slow [reference book](cpp/tests/reference_book.hpp) that just scans a flat list is easy to check by eye. The test sends 100,000 random orders and cancels to both books and checks they agree after every step. If the real book swapped "oldest first" for "newest first", this test would catch it within a few dozen steps.
 - **Replay test** ([`engine_test.cpp`](cpp/tests/engine_test.cpp)) records 20,000 random events, replays them into a fresh engine, and checks that the trades and the final book are identical.
-- **Network tests** ([`tcp_test.cpp`](cpp/tests/tcp_test.cpp)) start a real server on a random local port, talk to it with the client, and check every response and the final book.
+- **Network tests** ([`tcp_test.cpp`](cpp/tests/tcp_test.cpp)) start a real server on a random local port, talk to it with the client, and check every response and the final book, in every blocking/busy-poll combination. A 2,000-request busy-poll test checks each response against the engine called directly.
 - **Python tests** ([`test_python.py`](python/tests/test_python.py)) check the bindings, that the simulator repeats exactly for a given seed, and the market maker's cash and inventory accounting on a hand-worked example.
 - **Web tests** ([`test_web.py`](python/tests/test_web.py)) check the ladder ordering, that the book stays a steady size, order validation, and the real HTTP endpoints.
 - **CI** runs every test with GCC, with Clang, and under AddressSanitizer and UndefinedBehaviorSanitizer, which catch memory bugs.
 
 ## Performance
 
-See [BENCHMARKS.md](BENCHMARKS.md). On a shared cloud VM, the current median is **~115 ns per operation**, p99 is **~500 ns**, and the worst case is **under 2 ms** (down from 10 ms). A full round trip over TCP takes **~30 µs**, and almost all of that is the operating system, not the matching.
+See [BENCHMARKS.md](BENCHMARKS.md). On a shared cloud VM, the current median is **~115 ns per operation**, p99 is **~500 ns**, and the worst case is **under 2 ms** (down from 10 ms). A full round trip over TCP takes **~28 µs** with blocking sockets and **~7 µs** with busy-polling, and almost all of that is the operating system, not the matching.
 
 We report percentiles, not averages. In trading the slow outliers matter most, because the one slow order is the one that misses the trade.
 

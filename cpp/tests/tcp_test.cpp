@@ -3,6 +3,7 @@
 #include <gtest/gtest.h>
 
 #include <thread>
+#include <utility>
 
 namespace exchange {
 namespace {
@@ -52,13 +53,17 @@ TEST(HandleRequest, RejectsGarbageWithoutTouchingTheBook) {
 }
 
 // A real server on a real socket (localhost, port chosen by the OS).
-TEST(Tcp, ClientAndServerTalkOverLoopback) {
+// Runs once per mode: (server busy-polls?, client busy-polls?).
+class TcpModes : public ::testing::TestWithParam<std::pair<bool, bool>> {};
+
+TEST_P(TcpModes, ClientAndServerTalkOverLoopback) {
+    auto [server_busy_poll, client_busy_poll] = GetParam();
     MatchingEngine engine;
-    TcpServer server(0);
+    TcpServer server(0, server_busy_poll);
     std::thread server_thread([&] { server.serve_one_client(engine); });
 
     {
-        TcpClient client("127.0.0.1", server.port());
+        TcpClient client("127.0.0.1", server.port(), client_busy_poll);
         EXPECT_EQ(client.send(limit(1, Side::Sell, 100, 5)).status, wire::Status::Accepted);
         EXPECT_EQ(client.send(limit(2, Side::Sell, 101, 5)).status, wire::Status::Accepted);
         auto fill = client.send(limit(3, Side::Buy, 101, 7));
@@ -69,6 +74,34 @@ TEST(Tcp, ClientAndServerTalkOverLoopback) {
     server_thread.join();
     EXPECT_EQ(engine.book().best_ask(), 101);
     EXPECT_EQ(engine.book().volume_at(Side::Sell, 101), 3u);
+}
+
+INSTANTIATE_TEST_SUITE_P(Tcp, TcpModes,
+                         ::testing::Values(std::pair{false, false}, std::pair{true, true},
+                                           std::pair{true, false}, std::pair{false, true}));
+
+// Many requests in a row with both sides busy-polling: every response must
+// match what the engine gives when called directly, with no network.
+TEST(Tcp, BusyPollMatchesDirectCalls) {
+    MatchingEngine served;
+    MatchingEngine direct;
+    TcpServer server(0, true);
+    std::size_t handled = 0;
+    std::thread server_thread([&] { handled = server.serve_one_client(served); });
+
+    {
+        TcpClient client("127.0.0.1", server.port(), true);
+        for (OrderId id = 1; id <= 2000; ++id) {
+            Side side = id % 2 == 0 ? Side::Buy : Side::Sell;
+            Price price = 100 + static_cast<Price>(id % 7) - 3;
+            Event request = id % 5 == 0 ? cancel(id - 3) : limit(id, side, price, 1 + id % 4);
+            ASSERT_EQ(client.send(request), handle_request(direct, request)) << "request " << id;
+        }
+    }
+
+    server_thread.join();
+    EXPECT_EQ(handled, 2000u);
+    EXPECT_EQ(served.book().order_count(), direct.book().order_count());
 }
 
 }  // namespace
