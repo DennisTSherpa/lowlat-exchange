@@ -117,9 +117,9 @@ Python simulator + strategy ──pybind11──► the same C++ OrderBook
 - **Market maker** ([`market_maker.py`](python/backtest/market_maker.py)): it keeps one bid and one ask around the mid price and earns the spread when others trade with it. **Inventory skew** shifts both quotes against its position: long means quote lower, so it sells more and buys less.
 - **Edge per share** measures, for every fill, how far the trade price was from the fair price in the market maker's favour. It's a cleaner signal than profit, which swings with whatever inventory happens to be held.
 
-### Results
+### Results without costs
 
-`python3 python/backtest/market_maker.py` runs 20,000 steps per run and averages 10 seeds. "±" is the spread (standard deviation) across seeds. A fast market means the fair price moves twice as fast per step.
+`python3 python/backtest/market_maker.py` runs 20,000 steps per run and averages 10 seeds. "±" is the spread (standard deviation) across seeds. A fast market means the fair price moves twice as fast per step. These first numbers (from milestone 4) charge no fees and send orders with zero delay:
 
 | Scenario | PnL ($) | Edge per share (ticks) | Fills | Max position |
 |----------|---------|------------------------|-------|--------------|
@@ -132,6 +132,46 @@ What this shows:
 - **Making markets pays when the market is calm:** about a tick per share, close to the one-tick half spread it quotes.
 - **A fast market costs it most of that. This is adverse selection.** When the price moves before the quotes are updated, the providers' fresh orders trade against the stale quotes, so the market maker sells just before prices rise and buys just before they fall. Edge per share drops from 1.13 to 0.65 ticks. This is the main reason trading firms care about speed: the faster you can update quotes, the less of this you suffer.
 - **Skew trades profit for safety.** It quotes less aggressively on the side that would grow its position, so it gets fewer fills and earns less. But its largest position drops from 54 shares to 17, and the run-to-run spread of profit shrinks by 4–9×. Most real desks would take that trade.
+
+### Adding real-world costs
+
+A backtest that charges nothing flatters every strategy. The backtest now charges what a real market maker pays:
+
+- **Fees.** Each fill pays a fee per share. A resting order that gets hit is the *maker* and pays `maker_fee`; an order that trades the moment it arrives is the *taker* and pays `taker_fee`. The "with costs" runs use $0.001 maker and $0.003 taker per share. Many US venues actually *pay* makers a rebate; we assume they don't, to stay cautious.
+- **Order latency.** A quote decided at step *t* only reaches the book at step *t + 2*. Until then the old quotes stay live at their old prices, and a new quote can arrive already crossing the market, which makes it a taker.
+- **Queue position.** The quotes go into the real C++ book, which fills orders at the same price oldest first, so a new quote waits behind every order already resting at that price. Nothing extra was needed for this: it comes free from using the real engine.
+- **Position limit at the gateway.** The `max_inventory` check runs when orders reach the book, not when they were decided, so a late order can never push the position past the limit.
+- **The mid price ignores our own quotes.** The market maker prices off everyone else's best bid and ask (found with `depth()`), so it never ends up following itself.
+- **Risk numbers** ([`metrics.py`](python/backtest/metrics.py)): net P&L after fees, **Sharpe ratio** (average P&L per 1,000-step block divided by its standard deviation; the simulator has no calendar, so it isn't annualised), **max drawdown** (largest fall from a running peak), **turnover** (dollars traded) and **taker share** (how much of our volume crossed the spread).
+
+Default strategy (half spread 1 tick, skew 0.1), 20,000 steps, 10 seeds:
+
+| Scenario | Net PnL ($) | Fees ($) | Sharpe per 1k steps | Max drawdown ($) | Fills | Turnover ($) | Taker share |
+|---|---|---|---|---|---|---|---|
+| calm market, no costs | 116.93 ± 3.84 | 0.00 | 6.34 | 0.47 | 2,853 | 1,106,079 | 0% |
+| calm market, fees | 105.86 ± 3.58 | 11.06 | 6.25 | 0.48 | 2,853 | 1,106,079 | 0% |
+| calm market, fees + 2-step latency | 98.89 ± 4.51 | 11.46 | 5.61 | 0.75 | 2,932 | 1,139,167 | 0% |
+| fast market, no costs | 35.41 ± 4.22 | 0.00 | 2.46 | 1.82 | 1,238 | 449,904 | 0% |
+| fast market, fees | 30.90 ± 4.02 | 4.51 | 2.28 | 1.85 | 1,238 | 449,904 | 0% |
+| fast market, fees + 2-step latency | 14.06 ± 5.42 | 6.10 | 0.78 | 4.02 | 1,548 | 565,467 | 4% |
+
+- In a calm market, costs take about 15% of the profit. In a fast market they take **60%**: P&L drops from $35 to $14, Sharpe from 2.5 to 0.8 and drawdown doubles.
+- **Latency hurts far more than fees in a fast market** ($17 vs $4.5). The two-step delay leaves stale quotes in the book for longer, so they are picked off more often (more fills, but worse ones), and 4% of volume ends up paying the taker fee. This is the same adverse selection as above, and the clearest argument in this repo for a fast engine.
+
+### Fitting on one set of runs, testing on another
+
+Picking parameters on the same data you report on overstates results. So the script picks the half spread (1–4 ticks) and skew (0–0.2) with the best average Sharpe on **training seeds 1–5 only**, then reports on **unseen seeds 101–110**, next to the default parameters as a baseline. All with fees and 2-step latency:
+
+| Market, strategy | Net PnL ($) | Fees ($) | Sharpe per 1k steps | Max drawdown ($) | Fills | Turnover ($) | Taker share |
+|---|---|---|---|---|---|---|---|
+| calm: baseline (half spread 1, skew 0.1) | 99.18 ± 4.27 | 11.40 | 5.86 | 0.70 | 2,911 | 1,134,621 | 0% |
+| calm: fitted (half spread 1, skew 0.1) | 99.18 ± 4.27 | 11.40 | 5.86 | 0.70 | 2,911 | 1,134,621 | 0% |
+| fast: baseline (half spread 1, skew 0.1) | 13.51 ± 3.72 | 6.10 | 0.64 | 3.70 | 1,548 | 570,544 | 3% |
+| fast: fitted (half spread 1, skew 0.1) | 13.51 ± 3.72 | 6.10 | 0.64 | 3.70 | 1,548 | 570,544 | 3% |
+
+The search picked the default parameters in both markets, so there was no improvement to find on this grid. The out-of-sample numbers match the in-sample ones closely, which is what you expect when the test runs come from the same simulator.
+
+**Important:** all of this is *simulated* order flow, so it says how the strategy behaves under this model, not whether it would make money on a real market. Real historical data is the next step. Backtest results never guarantee live profits.
 
 ## Live web view
 
@@ -151,7 +191,7 @@ browser ──polls /api/state 4× a second──► server.py ──► simulat
 - **Randomized comparison** (limit orders, market orders and cancels) ([`random_compare_test.cpp`](cpp/tests/random_compare_test.cpp)): a slow [reference book](cpp/tests/reference_book.hpp) that just scans a flat list is easy to check by eye. The test sends 100,000 random orders and cancels to both books and checks they agree after every step. If the real book swapped "oldest first" for "newest first", this test would catch it within a few dozen steps.
 - **Replay test** ([`engine_test.cpp`](cpp/tests/engine_test.cpp)) records 20,000 random events, replays them into a fresh engine, and checks that the trades and the final book are identical.
 - **Network tests** ([`tcp_test.cpp`](cpp/tests/tcp_test.cpp)) start a real server on a random local port, talk to it with the client, and check every response and the final book, in every blocking/busy-poll combination. A 2,000-request busy-poll test checks each response against the engine called directly.
-- **Python tests** ([`test_python.py`](python/tests/test_python.py)) check the bindings, that the simulator repeats exactly for a given seed, and the market maker's cash and inventory accounting on a hand-worked example.
+- **Python tests** ([`test_python.py`](python/tests/test_python.py)) check the bindings, that the simulator repeats exactly for a given seed, the market maker's cash, inventory and fee accounting on hand-worked examples, the position limit under latency, and the Sharpe and drawdown formulas.
 - **Web tests** ([`test_web.py`](python/tests/test_web.py)) check the ladder ordering, that the book stays a steady size, order validation, and the real HTTP endpoints.
 - **CI** runs every test with GCC, with Clang, and under AddressSanitizer and UndefinedBehaviorSanitizer, which catch memory bugs.
 
@@ -171,7 +211,7 @@ cpp/bench/              Google Benchmark + latency percentile tool
 cpp/tools/              exchange_server, load_client, record_session, replay_session
 python/bindings/        pybind11 module exposing the order book
 python/sim/             market simulator
-python/backtest/        market-making strategy and backtest
+python/backtest/        market-making strategy, backtest with costs, risk metrics
 python/web/             live web view (server + one static page)
 python/tests/           Python tests (standard-library unittest)
 .github/workflows/      CI

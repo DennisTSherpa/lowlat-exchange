@@ -13,6 +13,22 @@ It has two risks:
     the trades it gets are the bad ones (it sells just before the price goes
     up). The faster the market moves, the worse this gets.
 
+The backtest also charges the costs a real market maker pays:
+  * Fees: every fill pays an exchange fee per share. Orders that rest in the
+    book and get hit ("maker") usually pay less than orders that trade
+    straight away ("taker").
+  * Latency: a decision made at step t only reaches the book at step
+    t + latency_steps. Until then the old quotes stay live at stale prices.
+  * Queue position: the quotes go into the real C++ book, which fills orders
+    at the same price oldest-first, so a new quote waits behind everyone
+    already resting at that price.
+  * Position limit: checked again when the orders reach the book, so a late
+    order can never push the position past max_inventory.
+
+The second table fits the parameters on training seeds and reports them on
+different (out-of-sample) seeds, next to the default parameters as a baseline.
+This is simulated order flow, not real market data.
+
 Run it:
     PYTHONPATH=build/python python3 python/backtest/market_maker.py
 """
@@ -20,16 +36,20 @@ Run it:
 from __future__ import annotations
 
 import argparse
+import itertools
 import math
 import os
 import statistics
 import sys
+from collections import deque
 from dataclasses import dataclass, field
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "sim"))
 
 import exchange_py as ex  # noqa: E402
 from simulator import IdGenerator, MarketSimulator, SimConfig  # noqa: E402
+
+from metrics import max_drawdown, sharpe  # noqa: E402
 
 TICK_DOLLARS = 0.01  # one price tick is one cent
 
@@ -40,6 +60,12 @@ class MarketMakerConfig:
     size: int = 5              # quantity per quote
     max_inventory: int = 50    # stop buying (or selling) beyond this position
     skew: float = 0.1          # ticks to shift quotes per unit of inventory (0 = no skew)
+    maker_fee: float = 0.0     # dollars per share when our resting order is hit
+    taker_fee: float = 0.0     # dollars per share when our order trades on arrival
+
+
+# A quote decision: (bid price or None, ask price or None), in ticks.
+Quotes = tuple[int | None, int | None]
 
 
 @dataclass
@@ -56,16 +82,21 @@ class MarketMaker:
     # for each fill, how far the price was from the true fair price, in our
     # favour. Positive means we bought below fair or sold above it.
     edge_ticks: float = 0.0
-    _my_orders: dict[int, ex.Side] = field(default_factory=dict)
+    fees: float = 0.0          # dollars paid in exchange fees
+    taker_volume: int = 0      # shares that traded as taker (crossed the spread)
+    # Our live orders: id -> [side, price, quantity not yet filled].
+    _my_orders: dict[int, list] = field(default_factory=dict)
     _last_mid: float | None = None
 
     def on_trades(self, trades: list[ex.Trade], fair_price: float) -> None:
         """Updates inventory and cash for every trade that involved our orders."""
         for trade in trades:
             for order_id in (trade.maker_id, trade.taker_id):
-                side = self._my_orders.get(order_id)
-                if side is None:
+                order = self._my_orders.get(order_id)
+                if order is None:
                     continue
+                side = order[0]
+                order[2] -= trade.quantity
                 if side == ex.Side.Buy:
                     self.inventory += trade.quantity
                     self.cash -= trade.price * trade.quantity
@@ -74,44 +105,83 @@ class MarketMaker:
                     self.inventory -= trade.quantity
                     self.cash += trade.price * trade.quantity
                     self.edge_ticks += (trade.price - fair_price) * trade.quantity
+                maker = order_id == trade.maker_id
+                fee = self.config.maker_fee if maker else self.config.taker_fee
+                self.fees += fee * trade.quantity
+                if not maker:
+                    self.taker_volume += trade.quantity
                 self.fills += 1
                 self.volume += trade.quantity
                 self.max_abs_inventory = max(self.max_abs_inventory, abs(self.inventory))
 
     def requote(self, fair_price: float) -> None:
-        """Cancels the old quotes and places new ones around the mid price."""
+        """Decides new quotes and sends them straight away (no latency)."""
+        self.send_quotes(self.decide_quotes(), fair_price)
+
+    def decide_quotes(self) -> Quotes:
+        """Works out where to quote from what the book looks like right now.
+
+        The mid price comes from everyone else's orders: our own quotes are
+        left out, otherwise the market maker would just be following itself.
+        """
+        bid, ask = self._best_price_of_others(ex.Side.Buy), self._best_price_of_others(ex.Side.Sell)
+        if bid is not None and ask is not None:
+            self._last_mid = (bid + ask) / 2
+        if self._last_mid is None:
+            return (None, None)  # nothing to price off yet
+
+        cfg = self.config
+        reference = self._last_mid - cfg.skew * self.inventory
+        return (math.floor(reference - cfg.half_spread), math.ceil(reference + cfg.half_spread))
+
+    def _best_price_of_others(self, side: ex.Side) -> int | None:
+        for price, quantity in self.book.depth(side, 3):  # we have at most one order per side
+            ours = sum(q for s, p, q in self._my_orders.values() if s == side and p == price)
+            if quantity > ours:
+                return price
+        return None
+
+    def send_quotes(self, quotes: Quotes, fair_price: float) -> None:
+        """Cancels the old quotes and places the new ones in the book.
+
+        The position limit is checked here, when the orders reach the book,
+        not when they were decided: with latency the position may have
+        changed in between.
+        """
         for order_id in list(self._my_orders):
             if self.book.has_order(order_id):
                 self.book.cancel(order_id)
         self._my_orders.clear()
 
-        bid, ask = self.book.best_bid(), self.book.best_ask()
-        if bid is not None and ask is not None:
-            self._last_mid = (bid + ask) / 2
-        if self._last_mid is None:
-            return  # nothing to price off yet
-
-        cfg = self.config
-        reference = self._last_mid - cfg.skew * self.inventory
-        if self.inventory < cfg.max_inventory:
-            self._place(ex.Side.Buy, math.floor(reference - cfg.half_spread), fair_price)
-        if self.inventory > -cfg.max_inventory:
-            self._place(ex.Side.Sell, math.ceil(reference + cfg.half_spread), fair_price)
+        bid_price, ask_price = quotes
+        if bid_price is not None and self.inventory < self.config.max_inventory:
+            self._place(ex.Side.Buy, bid_price, fair_price)
+        if ask_price is not None and self.inventory > -self.config.max_inventory:
+            self._place(ex.Side.Sell, ask_price, fair_price)
 
     def _place(self, side: ex.Side, price: int, fair_price: float) -> None:
         order_id = self.ids.next()
-        self._my_orders[order_id] = side
+        self._my_orders[order_id] = [side, price, self.config.size]
         # The quote can trade straight away if the market has moved through it.
         self.on_trades(self.book.add_limit(order_id, side, price, self.config.size), fair_price)
 
     def pnl_ticks(self, mark_price: float) -> float:
-        """Profit so far, valuing current inventory at mark_price."""
+        """Profit so far before fees, valuing current inventory at mark_price."""
         return self.cash + self.inventory * mark_price
+
+    def net_pnl_dollars(self, mark_price: float) -> float:
+        """Profit after fees, in dollars."""
+        return self.pnl_ticks(mark_price) * TICK_DOLLARS - self.fees
 
 
 @dataclass
 class BacktestResult:
-    pnl_dollars: float
+    pnl_dollars: float     # net of fees
+    fees_dollars: float
+    sharpe: float          # per 1,000 steps, see metrics.py
+    max_drawdown: float    # dollars
+    turnover: float        # dollars traded (both sides added up)
+    taker_share: float     # fraction of our volume that crossed the spread
     edge_per_share: float  # average ticks gained (or lost) against fair per share traded
     fills: int
     volume: int
@@ -120,7 +190,9 @@ class BacktestResult:
     pnl_series: list[float]
 
 
-def run_backtest(steps: int, sim_config: SimConfig, mm_config: MarketMakerConfig) -> BacktestResult:
+def run_backtest(
+    steps: int, sim_config: SimConfig, mm_config: MarketMakerConfig, latency_steps: int = 0
+) -> BacktestResult:
     book = ex.OrderBook()
     ids = IdGenerator()
     sim = MarketSimulator(book, ids, sim_config)
@@ -130,15 +202,27 @@ def run_backtest(steps: int, sim_config: SimConfig, mm_config: MarketMakerConfig
     for _ in range(50):
         sim.step()
 
+    # Quote decisions on their way to the book: (step it arrives, quotes).
+    in_flight: deque[tuple[int, Quotes]] = deque()
     pnl_series = []
-    for _ in range(steps):
-        mm.requote(sim.fair_price)
+    turnover = 0.0
+    for step in range(steps):
+        volume_before = mm.volume
+        in_flight.append((step + latency_steps, mm.decide_quotes()))
+        while in_flight and in_flight[0][0] <= step:
+            mm.send_quotes(in_flight.popleft()[1], sim.fair_price)
         trades = sim.step()  # the fair price moves first, then the order flow arrives
         mm.on_trades(trades, sim.fair_price)
-        pnl_series.append(mm.pnl_ticks(sim.fair_price) * TICK_DOLLARS)
+        turnover += (mm.volume - volume_before) * sim.fair_price * TICK_DOLLARS
+        pnl_series.append(mm.net_pnl_dollars(sim.fair_price))
 
     return BacktestResult(
         pnl_dollars=pnl_series[-1],
+        fees_dollars=mm.fees,
+        sharpe=sharpe(pnl_series),
+        max_drawdown=max_drawdown(pnl_series),
+        turnover=turnover,
+        taker_share=mm.taker_volume / mm.volume if mm.volume else 0.0,
         edge_per_share=mm.edge_ticks / mm.volume if mm.volume else 0.0,
         fills=mm.fills,
         volume=mm.volume,
@@ -148,40 +232,92 @@ def run_backtest(steps: int, sim_config: SimConfig, mm_config: MarketMakerConfig
     )
 
 
+# Costs used for the "with costs" rows. Typical for US equities: taking
+# liquidity costs about $0.003 per share. Many venues pay a rebate to makers,
+# but we assume none and charge $0.001 for clearing and regulatory fees, to
+# stay on the cautious side.
+REALISTIC_FEES = dict(maker_fee=0.001, taker_fee=0.003)
+REALISTIC_LATENCY = 2  # steps between deciding on quotes and them reaching the book
+
+TRAIN_SEEDS = range(1, 6)
+TEST_SEEDS = range(101, 111)
+
+
+def average(steps: int, seeds, volatility: float, mm_config: MarketMakerConfig, latency: int) -> dict:
+    results = [
+        run_backtest(steps, SimConfig(seed=seed, volatility=volatility), mm_config, latency)
+        for seed in seeds
+    ]
+    return {
+        "pnl": statistics.mean(r.pnl_dollars for r in results),
+        "pnl_sd": statistics.stdev(r.pnl_dollars for r in results) if len(results) > 1 else 0.0,
+        "fees": statistics.mean(r.fees_dollars for r in results),
+        "sharpe": statistics.mean(r.sharpe for r in results),
+        "drawdown": statistics.mean(r.max_drawdown for r in results),
+        "fills": statistics.mean(r.fills for r in results),
+        "turnover": statistics.mean(r.turnover for r in results),
+        "taker": statistics.mean(r.taker_share for r in results),
+        "edge": statistics.mean(r.edge_per_share for r in results),
+    }
+
+
+def row(name: str, m: dict) -> str:
+    return (
+        f"| {name} | {m['pnl']:,.2f} ± {m['pnl_sd']:,.2f} | {m['fees']:,.2f} | {m['sharpe']:.2f} "
+        f"| {m['drawdown']:,.2f} | {m['fills']:,.0f} | {m['turnover']:,.0f} | {m['taker']:.0%} |"
+    )
+
+
+HEADER = (
+    "| {first} | Net PnL ($) | Fees ($) | Sharpe per 1k steps | Max drawdown ($) | Fills | Turnover ($) | Taker share |\n"
+    "|---|---|---|---|---|---|---|---|"
+)
+
+
+def fit(steps: int, volatility: float) -> MarketMakerConfig:
+    """Picks the half spread and skew with the best average Sharpe on the TRAINING seeds only."""
+    best = None
+    for half_spread, skew in itertools.product([1, 2, 3, 4], [0.0, 0.05, 0.1, 0.2]):
+        config = MarketMakerConfig(half_spread=half_spread, skew=skew, **REALISTIC_FEES)
+        score = average(steps, TRAIN_SEEDS, volatility, config, REALISTIC_LATENCY)["sharpe"]
+        if best is None or score > best[0]:
+            best = (score, config)
+    return best[1]
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--steps", type=int, default=20_000)
     parser.add_argument("--seeds", type=int, default=10, help="number of random seeds to average over")
     args = parser.parse_args()
-
-    # (name, fair price volatility per step in ticks, inventory skew)
-    scenarios = [
-        ("calm market, no skew", 0.3, 0.0),
-        ("calm market, skew", 0.3, 0.1),
-        ("fast market, no skew", 0.6, 0.0),
-        ("fast market, skew", 0.6, 0.1),
-    ]
+    seeds = range(1, args.seeds + 1)
 
     print(f"{args.steps:,} steps per run, average of {args.seeds} seeds (± is the spread across seeds)\n")
-    print("| Scenario | PnL ($) | Edge per share (ticks) | Fills | Max position |")
-    print("|----------|---------|------------------------|-------|--------------|")
-    for name, volatility, skew in scenarios:
-        results = [
-            run_backtest(
-                args.steps,
-                SimConfig(seed=seed, volatility=volatility),
-                MarketMakerConfig(skew=skew),
-            )
-            for seed in range(1, args.seeds + 1)
-        ]
-        pnl = [r.pnl_dollars for r in results]
-        edge = [r.edge_per_share for r in results]
-        print(
-            f"| {name} | {statistics.mean(pnl):,.2f} ± {statistics.stdev(pnl):,.2f} "
-            f"| {statistics.mean(edge):.2f} ± {statistics.stdev(edge):.2f} "
-            f"| {statistics.mean(r.fills for r in results):,.0f} "
-            f"| {statistics.mean(r.max_abs_inventory for r in results):.0f} |"
-        )
+    print("Table 1: what costs do to the default market maker (half spread 1, skew 0.1)\n")
+    print(HEADER.format(first="Scenario"))
+    for market, volatility in [("calm", 0.3), ("fast", 0.6)]:
+        for name, fees, latency in [
+            ("no costs", {}, 0),
+            ("fees", REALISTIC_FEES, 0),
+            (f"fees + {REALISTIC_LATENCY}-step latency", REALISTIC_FEES, REALISTIC_LATENCY),
+        ]:
+            m = average(args.steps, seeds, volatility, MarketMakerConfig(**fees), latency)
+            print(row(f"{market} market, {name}", m))
+
+    print(
+        f"\nTable 2: parameters fitted on training seeds {TRAIN_SEEDS.start}-{TRAIN_SEEDS.stop - 1}, "
+        f"results on unseen seeds {TEST_SEEDS.start}-{TEST_SEEDS.stop - 1} (fees + latency)\n"
+    )
+    print(HEADER.format(first="Market, strategy"))
+    for market, volatility in [("calm", 0.3), ("fast", 0.6)]:
+        fitted = fit(args.steps, volatility)
+        baseline = MarketMakerConfig(**REALISTIC_FEES)
+        for name, config in [
+            ("baseline (half spread 1, skew 0.1)", baseline),
+            (f"fitted (half spread {fitted.half_spread:g}, skew {fitted.skew:g})", fitted),
+        ]:
+            m = average(args.steps, TEST_SEEDS, volatility, config, REALISTIC_LATENCY)
+            print(row(f"{market}: {name}", m))
 
 
 if __name__ == "__main__":

@@ -14,6 +14,7 @@ sys.path.insert(0, os.path.join(HERE, "..", "backtest"))
 
 import exchange_py as ex  # noqa: E402
 from market_maker import MarketMaker, MarketMakerConfig, run_backtest  # noqa: E402
+from metrics import block_pnl, max_drawdown, sharpe  # noqa: E402
 from simulator import IdGenerator, MarketSimulator, SimConfig  # noqa: E402
 
 
@@ -102,6 +103,73 @@ class MarketMakerTest(unittest.TestCase):
         b = run_backtest(1000, SimConfig(seed=5), MarketMakerConfig())
         self.assertEqual(a.pnl_series, b.pnl_series)
         self.assertGreater(a.fills, 0)
+
+
+    def test_fees_maker_and_taker(self):
+        book = ex.OrderBook()
+        ids = IdGenerator()
+        book.add_limit(ids.next(), ex.Side.Buy, 95, 100)
+        book.add_limit(ids.next(), ex.Side.Sell, 105, 100)
+        config = MarketMakerConfig(half_spread=2, size=5, skew=0, maker_fee=0.001, taker_fee=0.003)
+        mm = MarketMaker(book, ids, config)
+        mm.requote(fair_price=100)
+        mm.on_trades(book.add_market(ids.next(), ex.Side.Sell, 5), fair_price=100)  # our bid is hit: maker
+        self.assertAlmostEqual(mm.fees, 5 * 0.001)
+        # Quote an ask that crosses someone's bid at 99: it trades on arrival, so it pays the taker fee.
+        book.add_limit(ids.next(), ex.Side.Buy, 99, 5)
+        mm.send_quotes((None, 99), fair_price=100)
+        self.assertEqual(mm.inventory, 0)
+        self.assertAlmostEqual(mm.fees, 5 * 0.001 + 5 * 0.003)
+        self.assertEqual(mm.taker_volume, 5)
+        # Bought 5 at 98, sold 5 at 99: one tick (one cent) per share, minus fees.
+        self.assertAlmostEqual(mm.net_pnl_dollars(100), 5 * 0.01 - 5 * 0.004)
+
+    def test_mid_ignores_our_own_quotes(self):
+        book = ex.OrderBook()
+        ids = IdGenerator()
+        book.add_limit(ids.next(), ex.Side.Buy, 90, 100)
+        book.add_limit(ids.next(), ex.Side.Sell, 110, 100)
+        mm = MarketMaker(book, ids, MarketMakerConfig(half_spread=2, size=5, skew=0))
+        mm.requote(fair_price=100)
+        self.assertEqual(book.best_bid(), 98)
+        # Our quotes are now the best prices, but the mid of everyone else is still 100.
+        self.assertEqual(mm.decide_quotes(), (98, 102))
+
+    def test_position_limit_checked_when_orders_arrive(self):
+        book = ex.OrderBook()
+        ids = IdGenerator()
+        book.add_limit(ids.next(), ex.Side.Buy, 90, 100)
+        book.add_limit(ids.next(), ex.Side.Sell, 110, 100)
+        mm = MarketMaker(book, ids, MarketMakerConfig(half_spread=2, size=5, skew=0, max_inventory=5))
+        quotes = mm.decide_quotes()  # decided while flat: both sides
+        mm.inventory = 5             # but by the time they arrive we are at the limit
+        mm.send_quotes(quotes, fair_price=100)
+        self.assertEqual(book.best_bid(), 90)  # no new bid
+        self.assertEqual(book.best_ask(), 102)
+
+    def test_latency_and_fees_cost_money(self):
+        def run(**kwargs):
+            latency = kwargs.pop("latency", 0)
+            return run_backtest(3000, SimConfig(seed=7, volatility=0.6), MarketMakerConfig(**kwargs), latency)
+
+        free = run()
+        with_fees = run(maker_fee=0.001, taker_fee=0.003)
+        slow = run(maker_fee=0.001, taker_fee=0.003, latency=3)
+        self.assertEqual(free.fills, with_fees.fills)  # fees don't change what trades
+        self.assertAlmostEqual(free.pnl_dollars - with_fees.pnl_dollars, with_fees.fees_dollars)
+        self.assertLess(slow.pnl_dollars, with_fees.pnl_dollars)
+
+
+class MetricsTest(unittest.TestCase):
+    def test_max_drawdown(self):
+        self.assertEqual(max_drawdown([0, 10, 4, 12, 6]), 6)
+        self.assertEqual(max_drawdown([1, 2, 3]), 0)
+        self.assertEqual(max_drawdown([-5, 2]), 5)  # falls from the starting zero
+
+    def test_block_pnl_and_sharpe(self):
+        self.assertEqual(block_pnl([1, 2, 3, 5, 6, 9], 2), [2, 3, 4])
+        self.assertAlmostEqual(sharpe([1, 2, 3, 5, 6, 9], 2), 3 / 1)
+        self.assertEqual(sharpe([1, 2, 3, 4], 2), 0.0)  # no variation: defined as 0
 
 
 if __name__ == "__main__":
