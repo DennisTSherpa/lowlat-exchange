@@ -91,6 +91,39 @@ TEST(OrderBook, CancelledOrderLosesItsPlaceInLine) {
     EXPECT_EQ(trades[0].maker_id, 2u);
 }
 
+// The orders at one price form a linked list inside the order pool. Removing
+// the middle or the newest order must keep the others in arrival order.
+TEST(OrderBook, CancelFromMiddleAndBackKeepsArrivalOrder) {
+    OrderBook book;
+    for (OrderId id = 1; id <= 4; ++id) book.add_limit(sell(id, 100, 1));
+    EXPECT_TRUE(book.cancel(2));  // middle
+    EXPECT_TRUE(book.cancel(4));  // newest
+    EXPECT_EQ(book.volume_at(Side::Sell, 100), 2u);
+    auto trades = book.add_limit(buy(5, 100, 2));
+    ASSERT_EQ(trades.size(), 2u);
+    EXPECT_EQ(trades[0].maker_id, 1u);
+    EXPECT_EQ(trades[1].maker_id, 3u);
+    EXPECT_EQ(book.order_count(), 0u);
+}
+
+// A slot freed by a fill or a cancel is reused by the next order. The new
+// order must not inherit anything from the order that used the slot before.
+TEST(OrderBook, ReusedPoolSlotsStartClean) {
+    OrderBook book(2);  // tiny reservation: the pool has to grow and reuse
+    for (OrderId round = 0; round < 100; ++round) {
+        OrderId base = round * 10;
+        book.add_limit(sell(base + 1, 100, 3));
+        book.add_limit(sell(base + 2, 101, 3));
+        book.add_limit(sell(base + 3, 100, 3));
+        book.cancel(base + 1);
+        auto trades = book.add_limit(buy(base + 4, 101, 6));  // takes 3 then 2
+        ASSERT_EQ(trades.size(), 2u);
+        EXPECT_EQ(trades[0].maker_id, base + 3);
+        EXPECT_EQ(trades[1].maker_id, base + 2);
+        ASSERT_EQ(book.order_count(), 0u);
+    }
+}
+
 TEST(OrderBook, IgnoresZeroQuantityAndDuplicateIds) {
     OrderBook book;
     book.add_limit(buy(1, 99, 0));

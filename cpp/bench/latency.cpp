@@ -8,6 +8,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <new>
 #include <vector>
 
 #include "exchange/order_book.hpp"
@@ -15,6 +16,33 @@
 
 using namespace exchange;
 using Clock = std::chrono::steady_clock;
+
+// Count every heap allocation in the program by replacing the global
+// operator new. Asking the system allocator for memory is slow and its
+// time varies, so a fast hot path should allocate as rarely as possible.
+static std::size_t g_allocations = 0;
+
+// noinline: if GCC inlines this into vector code it warns falsely
+// (-Wstringop-overflow) about the malloc result.
+[[gnu::noinline]] void* operator new(std::size_t size) {
+    ++g_allocations;
+    if (void* p = std::malloc(size == 0 ? 1 : size)) return p;
+    throw std::bad_alloc();
+}
+void operator delete(void* p) noexcept { std::free(p); }
+void operator delete(void* p, std::size_t) noexcept { std::free(p); }
+
+// Requests with an explicit alignment (std::pmr containers make them) go
+// through these versions instead. Count them too.
+[[gnu::noinline]] void* operator new(std::size_t size, std::align_val_t align) {
+    ++g_allocations;
+    std::size_t a = static_cast<std::size_t>(align);
+    std::size_t rounded = (size + a - 1) / a * a;  // aligned_alloc needs a multiple of a
+    if (void* p = std::aligned_alloc(a, rounded == 0 ? a : rounded)) return p;
+    throw std::bad_alloc();
+}
+void operator delete(void* p, std::align_val_t) noexcept { std::free(p); }
+void operator delete(void* p, std::size_t, std::align_val_t) noexcept { std::free(p); }
 
 namespace {
 
@@ -45,6 +73,7 @@ int main(int argc, char** argv) {
     std::vector<long long> nanos;
     nanos.reserve(actions.size());
     std::size_t trades = 0;
+    const std::size_t allocations_before = g_allocations;
 
     for (const auto& action : actions) {
         auto start = Clock::now();
@@ -57,9 +86,13 @@ int main(int argc, char** argv) {
         nanos.push_back(std::chrono::duration_cast<std::chrono::nanoseconds>(end - start).count());
     }
 
+    const std::size_t allocations = g_allocations - allocations_before;
+
     std::sort(nanos.begin(), nanos.end());
     std::printf("actions: %zu  trades: %zu  resting at end: %zu\n", actions.size(), trades,
                 book.order_count());
+    std::printf("heap allocations during the run: %zu (%.2f per action)\n", allocations,
+                double(allocations) / double(actions.size()));
     std::printf("clock overhead (included below): ~%lld ns\n\n", clock_overhead_ns());
     std::printf("| p50 | p90 | p99 | p99.9 | max |\n");
     std::printf("|-----|-----|-----|-------|-----|\n");

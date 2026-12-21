@@ -21,6 +21,29 @@ cmake --build build
 
 The workload is fixed by a random seed (see `cpp/bench/workload.hpp`). It is about 70% new limit orders within ±50 ticks of a mid price and 30% cancels of recent orders. Roughly half the orders trade.
 
+## Order pool: no allocation per resting order (improvement, 2026-12-21)
+
+**What changed:** each price level used to be a `std::list<Order>`, which calls `operator new` for every order that rests and `operator delete` when it leaves. Now every order lives in one array reserved up front (the *order pool*). A level is a doubly linked list threaded through that array by index, and freed slots go on a free list to be reused. `./build/latency` now also counts heap allocations by replacing the global `operator new`.
+
+**Same machine** (4-vCPU shared cloud VM), 1,000,000 actions, pinned to one core with `taskset -c 2`. Old and new binaries were run alternately, five times each; the table shows the middle value of each column.
+
+| Version | allocations per action | p50 | p90 | p99 | p99.9 |
+|---------|-----------------------|-----|-----|-----|-------|
+| `std::list` per level (before) | 1.63 | 123 ns | 234 ns | 547 ns | 2295 ns |
+| **order pool (after)** | **1.20** | **117 ns** | **215 ns** | **466 ns** | **2053 ns** |
+
+Throughput (`./build/order_book_bench`, same core): mixed workload 9.15 → 10.31 million actions/s (+13%), resting-only adds 10.9 → 12.5 million/s (+14%).
+
+### What these numbers say
+
+- **The tail improved more than the median:** p99 is ~15% lower and p99.9 ~10% lower, while p50 moved only ~5%. Allocator calls are usually fast but sometimes slow, so removing them mostly trims the slow cases.
+- **The max did not improve in a way we can measure.** It ranged from 0.9 to 4.7 ms in both versions. Those spikes are the shared VM taking the CPU away, not the book.
+- **1.20 allocations per action are left:** the `std::vector<Trade>` each `add_limit` returns (about 0.5 per action), the hash table node for each resting order's id, and the `std::map` node when a new price level appears. Those are the next steps: a caller-supplied trade buffer, a flat (open addressing) id index, and an array indexed by price.
+
+### A tried idea that made things worse
+
+Giving the `std::map` and `std::unordered_map` a `std::pmr::unsynchronized_pool_resource` cut allocations to **0.52 per action**, but made the book **slower**: p50 ~134 ns vs ~117 ns, and slower at p90 and p99 too. The pool resource does more bookkeeping per request than glibc's `malloc`, whose per-thread cache already serves small blocks quickly. Fewer allocations only pay off when the replacement is cheaper, so this change was not kept.
+
 ## Busy-poll order entry (improvement, 2026-12-17)
 
 **Same machine** (4-vCPU shared cloud VM), loopback, same workload as milestone 3. Each mode was run three times with 100,000 requests; the table shows each mode's middle run by p50. Blocking (the old behavior) was rerun on the same day so the comparison is fair.

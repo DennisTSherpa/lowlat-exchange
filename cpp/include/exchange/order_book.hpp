@@ -1,7 +1,7 @@
 #pragma once
 
+#include <cstdint>
 #include <functional>
-#include <list>
 #include <map>
 #include <optional>
 #include <unordered_map>
@@ -16,20 +16,34 @@ namespace exchange {
 //   1. Better prices trade first (highest bid, lowest ask).
 //   2. At the same price, the order that arrived first trades first.
 //
-// This is the simple version, built only from standard containers:
-//   - each side is a std::map from price to a queue of orders (a "level"),
-//   - each level is a std::list, so the oldest order is at the front,
-//   - an unordered_map from order id to its place in the book makes
-//     cancel fast without searching.
+// Built from standard containers plus one small hand-written piece:
+//   - each side is a std::map from price to a "level" (a queue of orders),
+//   - all orders live in one pre-allocated array (the "order pool"), and a
+//     level is a doubly linked list threaded through that array by index,
+//     so the oldest order at a price is the level's head,
+//   - an unordered_map from order id to its slot in the pool makes cancel
+//     fast without searching.
+//
+// Why the pool: asking the system allocator (malloc / operator new) for
+// memory is slow and its time varies. The first version used std::list,
+// which allocates a new node for every order that rests and frees it when
+// the order leaves. Now a slot is taken from a free list in the array and
+// handed back when the order leaves: no allocation at all.
+//
+// The map and hash table still allocate a node per entry. Giving them a
+// std::pmr pool resource cut allocations further but made the book slower,
+// so they stay on the default allocator. See BENCHMARKS.md.
 class OrderBook {
 public:
     // The id index is a hash table. When it fills up it "rehashes": it
     // allocates a bigger table and moves every entry across, all inside one
     // unlucky add_limit call. With 85,000 resting orders that single call
     // took ~10 ms. Reserving room up front means it never has to grow
-    // during trading. See BENCHMARKS.md for the before/after numbers.
+    // during trading. The order pool reserves the same number of slots.
+    // See BENCHMARKS.md for the before/after numbers.
     explicit OrderBook(std::size_t expected_orders = 1'000'000) {
         locations_.reserve(expected_orders);
+        pool_.reserve(expected_orders);
     }
 
     // Matches the order against the opposite side, then rests whatever
@@ -63,17 +77,35 @@ public:
     std::size_t order_count() const { return locations_.size(); }
 
 private:
-    using Level = std::list<Order>;
+    // Slots are named by their index in pool_. Indexes stay valid when the
+    // array grows, pointers would not.
+    using Slot = std::uint32_t;
+    static constexpr Slot kNone = UINT32_MAX;
+
+    // One resting order plus its links to the orders before and after it
+    // at the same price. A free slot uses `next` to link the free list.
+    struct Node {
+        Order order;
+        Slot prev;
+        Slot next;
+    };
+
+    // Oldest order at this price is head, newest is tail.
+    struct Level {
+        Slot head = kNone;
+        Slot tail = kNone;
+    };
+
     // Bids are sorted highest first and asks lowest first, so the best
     // price on either side is always begin().
     using Bids = std::map<Price, Level, std::greater<Price>>;
     using Asks = std::map<Price, Level, std::less<Price>>;
 
-    struct Location {
-        Side side;
-        Price price;
-        Level::iterator position;
-    };
+    Slot take_slot(const Order& order);       // from the free list, or a new slot
+    void push_back(Level& level, Slot slot);  // newest order at this price
+    void unlink(Level& level, Slot slot);     // remove from anywhere in the level
+    void free_slot(Slot slot);                // give it back to the free list
+    Quantity level_total(const Level& level) const;
 
     template <typename OppositeSide, typename Crosses>
     void match(Order& incoming, OppositeSide& opposite, Crosses crosses,
@@ -82,9 +114,12 @@ private:
     template <typename SameSide>
     void rest(const Order& order, SameSide& same);
 
+    std::vector<Node> pool_;
+    Slot free_head_ = kNone;  // first free slot, or kNone if all are in use
+
     Bids bids_;
     Asks asks_;
-    std::unordered_map<OrderId, Location> locations_;
+    std::unordered_map<OrderId, Slot> locations_;
 };
 
 }  // namespace exchange

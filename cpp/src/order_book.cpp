@@ -1,7 +1,6 @@
 #include "exchange/order_book.hpp"
 
 #include <algorithm>
-#include <iterator>
 
 namespace exchange {
 
@@ -50,7 +49,8 @@ void OrderBook::match(Order& incoming, OppositeSide& opposite, Crosses crosses,
         }
 
         Level& level = best->second;
-        Order& resting = level.front();  // oldest order at this price
+        Slot oldest = level.head;  // oldest order at this price
+        Order& resting = pool_[oldest].order;
         Quantity filled = std::min(incoming.quantity, resting.quantity);
 
         trades.push_back(Trade{resting.id, incoming.id, resting.price, filled});
@@ -59,8 +59,9 @@ void OrderBook::match(Order& incoming, OppositeSide& opposite, Crosses crosses,
 
         if (resting.quantity == 0) {
             locations_.erase(resting.id);
-            level.pop_front();
-            if (level.empty()) {
+            unlink(level, oldest);
+            free_slot(oldest);
+            if (level.head == kNone) {
                 opposite.erase(best);
             }
         }
@@ -72,9 +73,9 @@ void OrderBook::rest(const Order& order, SameSide& same) {
     if (order.quantity == 0) {
         return;  // fully filled, nothing left to rest
     }
-    Level& level = same[order.price];
-    level.push_back(order);
-    locations_[order.id] = Location{order.side, order.price, std::prev(level.end())};
+    Slot slot = take_slot(order);
+    push_back(same[order.price], slot);
+    locations_[order.id] = slot;
 }
 
 bool OrderBook::cancel(OrderId id) {
@@ -82,23 +83,82 @@ bool OrderBook::cancel(OrderId id) {
     if (found == locations_.end()) {
         return false;
     }
-    const Location& where = found->second;
+    const Slot slot = found->second;
+    const Order& order = pool_[slot].order;
 
     auto remove_from = [&](auto& side) {
-        auto level = side.find(where.price);
-        level->second.erase(where.position);
-        if (level->second.empty()) {
+        auto level = side.find(order.price);
+        unlink(level->second, slot);
+        if (level->second.head == kNone) {
             side.erase(level);
         }
     };
-    if (where.side == Side::Buy) {
+    if (order.side == Side::Buy) {
         remove_from(bids_);
     } else {
         remove_from(asks_);
     }
 
     locations_.erase(found);
+    free_slot(slot);
     return true;
+}
+
+// --- The order pool ----------------------------------------------------------
+// A free slot's `next` points at the next free slot, so the free slots form a
+// stack: free_slot pushes, take_slot pops. Only when no slot is free does the
+// array grow by one, and room for that was reserved in the constructor.
+
+OrderBook::Slot OrderBook::take_slot(const Order& order) {
+    Slot slot;
+    if (free_head_ != kNone) {
+        slot = free_head_;
+        free_head_ = pool_[slot].next;
+    } else {
+        slot = static_cast<Slot>(pool_.size());
+        pool_.push_back(Node{});
+    }
+    pool_[slot] = Node{order, kNone, kNone};
+    return slot;
+}
+
+void OrderBook::free_slot(Slot slot) {
+    pool_[slot].next = free_head_;
+    free_head_ = slot;
+}
+
+// Standard doubly linked list operations, with indexes instead of pointers.
+void OrderBook::push_back(Level& level, Slot slot) {
+    pool_[slot].prev = level.tail;
+    pool_[slot].next = kNone;
+    if (level.tail == kNone) {
+        level.head = slot;
+    } else {
+        pool_[level.tail].next = slot;
+    }
+    level.tail = slot;
+}
+
+void OrderBook::unlink(Level& level, Slot slot) {
+    Node& node = pool_[slot];
+    if (node.prev == kNone) {
+        level.head = node.next;
+    } else {
+        pool_[node.prev].next = node.next;
+    }
+    if (node.next == kNone) {
+        level.tail = node.prev;
+    } else {
+        pool_[node.next].prev = node.prev;
+    }
+}
+
+Quantity OrderBook::level_total(const Level& level) const {
+    Quantity total = 0;
+    for (Slot s = level.head; s != kNone; s = pool_[s].next) {
+        total += pool_[s].order.quantity;
+    }
+    return total;
 }
 
 std::optional<Price> OrderBook::best_bid() const {
@@ -115,9 +175,7 @@ Quantity OrderBook::volume_at(Side side, Price price) const {
     auto sum = [&](const auto& book_side) -> Quantity {
         auto level = book_side.find(price);
         if (level == book_side.end()) return 0;
-        Quantity total = 0;
-        for (const Order& order : level->second) total += order.quantity;
-        return total;
+        return level_total(level->second);
     };
     return side == Side::Buy ? sum(bids_) : sum(asks_);
 }
@@ -127,9 +185,7 @@ std::vector<std::pair<Price, Quantity>> OrderBook::depth(Side side, std::size_t 
     auto collect = [&](const auto& book_side) {
         for (const auto& [price, level] : book_side) {
             if (result.size() == levels) break;
-            Quantity total = 0;
-            for (const Order& order : level) total += order.quantity;
-            result.emplace_back(price, total);
+            result.emplace_back(price, level_total(level));
         }
     };
     if (side == Side::Buy) {

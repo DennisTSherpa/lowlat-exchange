@@ -13,14 +13,14 @@
 namespace exchange {
 namespace {
 
-void run_random_session(std::uint32_t seed, int steps) {
+void run_random_session(std::uint32_t seed, int steps, std::size_t expected_orders = 1'000'000) {
     std::mt19937 rng(seed);
     // A narrow price range makes orders cross often, which is where bugs hide.
     std::uniform_int_distribution<Price> price(95, 105);
     std::uniform_int_distribution<Quantity> quantity(1, 20);
     std::uniform_int_distribution<int> percent(0, 99);
 
-    OrderBook book;
+    OrderBook book(expected_orders);
     testing::ReferenceBook reference;
     std::vector<OrderId> ids_used;
     OrderId next_id = 1;
@@ -58,6 +58,14 @@ void run_random_session(std::uint32_t seed, int steps) {
 TEST(RandomCompare, MatchesReferenceBook) {
     for (std::uint32_t seed = 1; seed <= 50; ++seed) {
         run_random_session(seed, 2000);
+    }
+}
+
+// Same check with room for only 4 orders reserved, so the order pool has to
+// grow past its reservation and reuses freed slots all the time.
+TEST(RandomCompare, MatchesReferenceBookWithTinyOrderPool) {
+    for (std::uint32_t seed = 1; seed <= 20; ++seed) {
+        run_random_session(seed, 2000, 4);
     }
 }
 

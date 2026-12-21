@@ -63,9 +63,11 @@ Every trade happens at the price of the order that was already waiting (the *mak
 ### Data structures ([`order_book.hpp`](cpp/include/exchange/order_book.hpp))
 
 ```
-bids:  std::map<price, list of orders>   sorted high → low, best bid = begin()
-asks:  std::map<price, list of orders>   sorted low → high, best ask = begin()
-index: std::unordered_map<order id, where the order sits>   for fast cancel
+bids:  std::map<price, level>   sorted high → low, best bid = begin()
+asks:  std::map<price, level>   sorted low → high, best ask = begin()
+level: {head, tail} of a linked list of orders, oldest first
+pool:  std::vector<order + prev/next index>   every resting order lives here
+index: std::unordered_map<order id, slot in pool>   for fast cancel
 ```
 
 - **Matching a buy:** while the lowest ask is at or below the buy's price, trade with the oldest order at that price, then remove anything that's fully filled.
@@ -73,6 +75,7 @@ index: std::unordered_map<order id, where the order sits>   for fast cancel
 - **Cancel:** look the id up in the index and erase it from its list directly. There's no search.
 - **Prices are integers** (ticks), not `double`, so prices compare exactly.
 - **Market orders** use the same matching loop, but any price counts as crossing, and whatever quantity is left over is dropped instead of resting.
+- **Orders live in a pre-allocated pool.** Instead of a `std::list` (one heap allocation per order), every order sits in one array reserved up front. The orders at a price are linked to each other by array index, and a freed slot goes on a free list so the next order reuses it. Resting an order no longer calls the allocator, which cut p99 latency by ~15%. See [BENCHMARKS.md](BENCHMARKS.md#order-pool-no-allocation-per-resting-order-improvement-2026-12-21).
 - **Room is reserved up front** in the id index, so it never has to resize in the middle of trading. Resizing once took 10 ms; see [BENCHMARKS.md](BENCHMARKS.md#milestone-2-no-hash-table-resize-during-trading) for how that was found.
 
 ## Matching engine and event log
@@ -197,7 +200,7 @@ browser ──polls /api/state 4× a second──► server.py ──► simulat
 
 ## Performance
 
-See [BENCHMARKS.md](BENCHMARKS.md). On a shared cloud VM, the current median is **~115 ns per operation**, p99 is **~500 ns**, and the worst case is **under 2 ms** (down from 10 ms). A full round trip over TCP takes **~28 µs** with blocking sockets and **~7 µs** with busy-polling, and almost all of that is the operating system, not the matching.
+See [BENCHMARKS.md](BENCHMARKS.md). On a shared cloud VM, the current median is **~117 ns per operation**, p99 is **~470 ns**, and the worst case is **under 2 ms** (down from 10 ms). A full round trip over TCP takes **~28 µs** with blocking sockets and **~7 µs** with busy-polling, and almost all of that is the operating system, not the matching.
 
 We report percentiles, not averages. In trading the slow outliers matter most, because the one slow order is the one that misses the trade.
 
