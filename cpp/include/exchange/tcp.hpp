@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <string>
+#include <vector>
 
 #include "exchange/matching_engine.hpp"
 #include "exchange/wire.hpp"
@@ -44,7 +45,16 @@ private:
 
 // Applies one request to the engine and builds the response. Kept separate
 // from the socket code so it can be tested without a network.
-wire::Response handle_request(MatchingEngine& engine, const Event& request);
+// `trades` is scratch space for the engine's trades: the server passes the
+// same vector for every request so it is allocated once, not per request.
+wire::Response handle_request(MatchingEngine& engine, const Event& request,
+                              std::vector<Trade>& trades);
+
+// Convenience version with its own scratch vector (used by tests).
+inline wire::Response handle_request(MatchingEngine& engine, const Event& request) {
+    std::vector<Trade> trades;
+    return handle_request(engine, request, trades);
+}
 
 class TcpClient {
 public:

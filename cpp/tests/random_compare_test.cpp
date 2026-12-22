@@ -24,6 +24,9 @@ void run_random_session(std::uint32_t seed, int steps, std::size_t expected_orde
     testing::ReferenceBook reference;
     std::vector<OrderId> ids_used;
     OrderId next_id = 1;
+    // The fast book uses the reusable-buffer API, the same way the server
+    // and the latency benchmark call it.
+    std::vector<Trade> trades;
 
     for (int step = 0; step < steps; ++step) {
         SCOPED_TRACE("seed " + std::to_string(seed) + ", step " + std::to_string(step));
@@ -37,12 +40,16 @@ void run_random_session(std::uint32_t seed, int steps, std::size_t expected_orde
         } else if (roll < 40) {
             Side side = percent(rng) < 50 ? Side::Buy : Side::Sell;
             Order order{next_id++, side, 0, quantity(rng)};
-            ASSERT_EQ(book.add_market(order), reference.add_market(order));
+            trades.clear();
+            book.add_market(order, trades);
+            ASSERT_EQ(trades, reference.add_market(order));
         } else {
             Side side = percent(rng) < 50 ? Side::Buy : Side::Sell;
             Order order{next_id++, side, price(rng), quantity(rng)};
             ids_used.push_back(order.id);
-            ASSERT_EQ(book.add_limit(order), reference.add_limit(order));
+            trades.clear();
+            book.add_limit(order, trades);
+            ASSERT_EQ(trades, reference.add_limit(order));
         }
 
         ASSERT_EQ(book.best_bid(), reference.best_bid());

@@ -21,6 +21,28 @@ cmake --build build
 
 The workload is fixed by a random seed (see `cpp/bench/workload.hpp`). It is about 70% new limit orders within ±50 ticks of a mid price and 30% cancels of recent orders. Roughly half the orders trade.
 
+## Reusable trade buffer: no allocation for trades (improvement, 2026-12-22)
+
+**What changed:** `add_limit` and `add_market` used to return a new `std::vector<Trade>`. Every order that traded paid for a heap allocation for that vector, and a free when the caller dropped it. Now the hot path takes a vector from the caller and appends to it: `book.add_limit(order, trades)`. The caller keeps one vector, calls `clear()` before each order, and passes it in again. `clear()` sets the size to 0 but keeps the memory, so after warm-up no memory is ever requested for trades. The TCP server, the matching engine and both benchmarks use it. The old vector-returning calls are still there as thin wrappers for tests, tools and Python.
+
+**Same machine and method as the order pool run below** (4-vCPU shared cloud VM, 1,000,000 actions, `taskset -c 2`, old and new binaries run alternately five times, middle value of each column):
+
+| Version | allocations per action | p50 | p90 | p99 | p99.9 |
+|---------|-----------------------|-----|-----|-----|-------|
+| returned `std::vector<Trade>` (before) | 1.20 | 110 ns | 212 ns | 448 ns | 1951 ns |
+| **reused trade buffer (after)** | **0.67** | **108 ns** | **190 ns** | **360 ns** | **1812 ns** |
+
+Throughput (`./build/order_book_bench --benchmark_filter=Mixed`, same core, alternated three times, middle run): mixed workload 11.0 → 13.0 million actions/s (+18%).
+
+### What these numbers say
+
+- **Allocations per action fell by 0.53**, about one per trading order, as expected.
+- **p50 did not change in a way we can measure** (the five runs of each overlap: 91-129 ns before, 87-120 ns after). Orders that rest without trading never allocated a vector, and they are about half the workload.
+- **p90 and p99 dropped ~10% and ~20%**, and throughput rose 18%. As with the order pool, removing allocator calls mostly trims the slower cases.
+- **The max is still VM noise** (0.06 to 0.9 ms in both versions).
+- **0.67 allocations per action are left:** the hash table node for each resting order's id and the `std::map` node when a new price level appears. Next steps: a flat (open addressing) id index, then an array indexed by price.
+- Note the "before" numbers here are a little faster than the "after" numbers in the order pool table: same code, different day on a shared VM. That is why every comparison reruns both versions side by side.
+
 ## Order pool: no allocation per resting order (improvement, 2026-12-21)
 
 **What changed:** each price level used to be a `std::list<Order>`, which calls `operator new` for every order that rests and `operator delete` when it leaves. Now every order lives in one array reserved up front (the *order pool*). A level is a doubly linked list threaded through that array by index, and freed slots go on a free list to be reused. `./build/latency` now also counts heap allocations by replacing the global `operator new`.

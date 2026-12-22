@@ -30,6 +30,9 @@ namespace exchange {
 // the order leaves. Now a slot is taken from a free list in the array and
 // handed back when the order leaves: no allocation at all.
 //
+// Trades go into a buffer the caller owns and reuses (see add_limit), so
+// matching does not allocate either.
+//
 // The map and hash table still allocate a node per entry. Giving them a
 // std::pmr pool resource cut allocations further but made the book slower,
 // so they stay on the default allocator. See BENCHMARKS.md.
@@ -47,14 +50,35 @@ public:
     }
 
     // Matches the order against the opposite side, then rests whatever
-    // quantity is left in the book. Returns the trades it produced, in order.
+    // quantity is left in the book. Appends the trades it produced, in
+    // order, to `trades` (existing contents are kept, so clear it first).
     // Orders with zero quantity or an id already in the book are ignored.
-    std::vector<Trade> add_limit(const Order& order);
+    //
+    // Why a caller-supplied buffer: returning a fresh std::vector<Trade>
+    // allocates heap memory on every order that trades. The caller can
+    // instead keep one vector, clear() it before each order and pass it in.
+    // clear() keeps the memory, so after the first few orders this never
+    // allocates again.
+    void add_limit(const Order& order, std::vector<Trade>& trades);
 
     // Trades immediately against the best prices on the other side, at any
     // price, until filled or the other side runs out. A market order never
     // rests: any quantity left over is dropped. order.price is ignored.
-    std::vector<Trade> add_market(const Order& order);
+    // Appends its trades to `trades`, like add_limit.
+    void add_market(const Order& order, std::vector<Trade>& trades);
+
+    // Convenience versions that return a new vector. Easier to use in tests,
+    // tools and Python, but they allocate whenever there is a trade.
+    std::vector<Trade> add_limit(const Order& order) {
+        std::vector<Trade> trades;
+        add_limit(order, trades);
+        return trades;
+    }
+    std::vector<Trade> add_market(const Order& order) {
+        std::vector<Trade> trades;
+        add_market(order, trades);
+        return trades;
+    }
 
     // Removes a resting order. Returns false if the id is not in the book
     // (never added, already cancelled, or already fully filled).

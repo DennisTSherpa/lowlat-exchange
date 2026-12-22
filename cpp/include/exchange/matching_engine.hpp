@@ -19,7 +19,16 @@ class MatchingEngine {
 public:
     explicit MatchingEngine(EventLogWriter* log = nullptr) : log_(log) {}
 
-    std::vector<Trade> process(const Event& event);
+    // Applies one event and appends its trades to `trades` (a buffer the
+    // caller reuses, so the hot path does not allocate; see OrderBook).
+    void process(const Event& event, std::vector<Trade>& trades);
+
+    // Convenience version that returns a new vector.
+    std::vector<Trade> process(const Event& event) {
+        std::vector<Trade> trades;
+        process(event, trades);
+        return trades;
+    }
 
     const OrderBook& book() const { return book_; }
 

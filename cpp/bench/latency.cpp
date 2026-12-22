@@ -73,6 +73,9 @@ int main(int argc, char** argv) {
     std::vector<long long> nanos;
     nanos.reserve(actions.size());
     std::size_t trades = 0;
+    // One trade buffer, reused for every order. clear() keeps its memory.
+    std::vector<Trade> trade_buffer;
+    trade_buffer.reserve(64);
     const std::size_t allocations_before = g_allocations;
 
     for (const auto& action : actions) {
@@ -80,7 +83,9 @@ int main(int argc, char** argv) {
         if (action.is_cancel) {
             book.cancel(action.order.id);
         } else {
-            trades += book.add_limit(action.order).size();
+            trade_buffer.clear();
+            book.add_limit(action.order, trade_buffer);
+            trades += trade_buffer.size();
         }
         auto end = Clock::now();
         nanos.push_back(std::chrono::duration_cast<std::chrono::nanoseconds>(end - start).count());

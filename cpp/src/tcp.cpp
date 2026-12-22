@@ -72,7 +72,8 @@ void set_non_blocking(int fd) {
 
 }  // namespace
 
-wire::Response handle_request(MatchingEngine& engine, const Event& request) {
+wire::Response handle_request(MatchingEngine& engine, const Event& request,
+                              std::vector<Trade>& trades) {
     const OrderId id = request.order.id;
 
     // Bytes from the network can hold anything. Reject unknown message
@@ -91,7 +92,9 @@ wire::Response handle_request(MatchingEngine& engine, const Event& request) {
     wire::Response response{valid ? wire::Status::Accepted : wire::Status::Rejected, id, 0, 0};
     // Every request goes to the engine (and its log), even rejected ones, so
     // a replay sees exactly what the server saw. Invalid requests change nothing.
-    for (const Trade& trade : engine.process(request)) {
+    trades.clear();  // keeps its memory, so no allocation after warm-up
+    engine.process(request, trades);
+    for (const Trade& trade : trades) {
         response.filled_quantity += trade.quantity;
         response.trade_count += 1;
     }
@@ -143,8 +146,10 @@ std::size_t TcpServer::serve_one_client(MatchingEngine& engine) {
     std::size_t handled = 0;
     try {
         wire::RequestBytes request{};
+        std::vector<Trade> trades;
+        trades.reserve(64);
         while (read_exact(client, request.data(), request.size())) {
-            wire::Response response = handle_request(engine, wire::decode_request(request));
+            wire::Response response = handle_request(engine, wire::decode_request(request), trades);
             wire::ResponseBytes reply = wire::encode(response);
             write_exact(client, reply.data(), reply.size());
             ++handled;

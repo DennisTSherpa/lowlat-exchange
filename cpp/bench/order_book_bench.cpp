@@ -42,12 +42,16 @@ void BM_MixedWorkload(benchmark::State& state) {
         state.PauseTiming();
         std::optional<OrderBook> book;
         book.emplace();
+        std::vector<Trade> trades;  // reused for every order
+        trades.reserve(64);
         state.ResumeTiming();
         for (const Action& action : actions) {
             if (action.is_cancel) {
                 benchmark::DoNotOptimize(book->cancel(action.order.id));
             } else {
-                benchmark::DoNotOptimize(book->add_limit(action.order));
+                trades.clear();
+                book->add_limit(action.order, trades);
+                benchmark::DoNotOptimize(trades.data());
             }
         }
         state.PauseTiming();

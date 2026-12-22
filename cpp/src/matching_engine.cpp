@@ -2,29 +2,28 @@
 
 namespace exchange {
 
-std::vector<Trade> MatchingEngine::process(const Event& event) {
+void MatchingEngine::process(const Event& event, std::vector<Trade>& trades) {
     if (log_ != nullptr) {
         log_->append(event);
     }
 
     switch (event.type) {
         case EventType::AddLimit:
-            return book_.add_limit(event.order);
+            book_.add_limit(event.order, trades);
+            break;
         case EventType::AddMarket:
-            return book_.add_market(event.order);
+            book_.add_market(event.order, trades);
+            break;
         case EventType::Cancel:
             book_.cancel(event.order.id);
-            return {};
+            break;
     }
-    return {};
 }
 
 std::vector<Trade> replay(const std::string& log_path, MatchingEngine& engine) {
     std::vector<Trade> all_trades;
     for (const Event& event : read_event_log(log_path)) {
-        for (const Trade& trade : engine.process(event)) {
-            all_trades.push_back(trade);
-        }
+        engine.process(event, all_trades);  // appends
     }
     return all_trades;
 }

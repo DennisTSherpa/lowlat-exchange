@@ -176,5 +176,42 @@ TEST(OrderBook, DepthListsBestLevelsFirst) {
     EXPECT_TRUE(OrderBook().depth(Side::Sell, 5).empty());
 }
 
+// The buffer versions append to what the caller passes in, so one vector
+// can collect trades from several orders, and the convenience versions
+// return exactly the same trades.
+TEST(OrderBook, TradeBufferIsAppendedTo) {
+    OrderBook book;
+    book.add_limit(sell(1, 100, 5));
+    book.add_limit(sell(2, 101, 5));
+
+    std::vector<Trade> trades;
+    book.add_limit(buy(3, 100, 2), trades);
+    book.add_market(buy(4, 0, 6), trades);
+    std::vector<Trade> expected{{1, 3, 100, 2}, {1, 4, 100, 3}, {2, 4, 101, 3}};
+    EXPECT_EQ(trades, expected);
+
+    OrderBook copy;
+    copy.add_limit(sell(1, 100, 5));
+    copy.add_limit(sell(2, 101, 5));
+    EXPECT_EQ(copy.add_limit(buy(3, 100, 2)), std::vector<Trade>{expected[0]});
+    EXPECT_EQ(copy.add_market(buy(4, 0, 6)), (std::vector<Trade>{expected[1], expected[2]}));
+}
+
+// clear() keeps the vector's memory, so a reused buffer stops growing once it
+// is big enough: matching then never needs new memory for trades.
+TEST(OrderBook, ReusedTradeBufferKeepsItsMemory) {
+    OrderBook book;
+    std::vector<Trade> trades;
+    trades.reserve(8);
+    const Trade* memory = trades.data();
+    for (OrderId id = 1; id <= 1000; id += 2) {
+        trades.clear();
+        book.add_limit(sell(id, 100, 3), trades);
+        book.add_limit(buy(id + 1, 100, 3), trades);
+        ASSERT_EQ(trades.size(), 1u);
+        ASSERT_EQ(trades.data(), memory);
+    }
+}
+
 }  // namespace
 }  // namespace exchange
