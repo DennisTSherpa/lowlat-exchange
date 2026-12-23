@@ -21,6 +21,33 @@ cmake --build build
 
 The workload is fixed by a random seed (see `cpp/bench/workload.hpp`). It is about 70% new limit orders within ±50 ticks of a mid price and 30% cancels of recent orders. Roughly half the orders trade.
 
+## Flat id index: open addressing (improvement, 2026-12-23)
+
+**What changed:** the book finds a resting order by id (for cancel and when a fill removes it) through a hash table. It used to be `std::unordered_map<OrderId, Slot>`, which allocates one heap node per entry and frees it on removal. Now it is [`IdIndex`](cpp/include/exchange/id_index.hpp): one array of `{id, slot}` entries, sized up front to at least twice the expected number of orders and a power of two.
+
+- **Insert:** start at position `id & (size - 1)`; if taken, try the next position, until a free one is found (*linear probing*).
+- **Find:** walk the same way; stop at the id or at a free entry.
+- **Erase:** free the entry, then shift later entries back into the gap when their walk passes through it (*backward-shift deletion*), so there are no "deleted" markers and lookups never stop too early.
+- The array stays at most half full, so walks are short. If it ever fills past half it doubles (a slow call, but still correct; the randomized reference-book test forces this with a tiny reservation).
+
+**Same machine and method as before** (4-vCPU shared cloud VM, 1,000,000 actions, `taskset -c 2`, old and new binaries run alternately five times, middle value of each column):
+
+| Version | allocations per action | p50 | p90 | p99 | p99.9 |
+|---------|-----------------------|-----|-----|-----|-------|
+| `std::unordered_map` (before) | 0.67 | 133 ns | 252 ns | 492 ns | 1990 ns |
+| flat index, scrambled hash (tried, dropped) | 0.24 | 190 ns | 312 ns | 564 ns | 2105 ns |
+| **flat index, `id & mask` (after)** | **0.24** | **81 ns** | **155 ns** | **307 ns** | **747 ns** |
+
+Throughput (`./build/order_book_bench --benchmark_filter=Mixed`, same core, alternated three times, middle run): mixed workload 10.3 → 13.7 million actions/s (+33%).
+
+### What these numbers say
+
+- **Allocations per action fell from 0.67 to 0.24.** What is left is the `std::map` node created when an order opens a new price level. Next step: an array indexed by price.
+- **The hash function mattered more than the allocation.** The first version multiplied the id by a large constant to scatter ids evenly ("Fibonacci hashing"). With a 1,000,000-order reservation the array is 32 MB, and scattered ids meant nearly every lookup was a cache miss: it was *slower* than `std::unordered_map` (p50 190 ns vs 133 ns). Using `id & mask` keeps ids that arrive close together in neighbouring entries, so they share cache lines. `std::hash<uint64_t>` is also the identity in common standard libraries, which is partly why the old map did well.
+- **Trade-off:** `id & mask` is fast for ids that count up, which is how this workload, the simulator and most venues assign them. Ids chosen to collide (all multiples of the array size) would make walks long. Here clients pick their own ids; a real venue would assign ids itself, which removes that risk.
+- **p99.9 dropped the most (~2.7x).** The old map's slow tail came from allocator calls and from chasing node pointers spread around the heap.
+- The "before" numbers are slower than the "after" numbers in yesterday's table: same code, a noisier day on a shared VM. Both versions were rerun side by side.
+
 ## Reusable trade buffer: no allocation for trades (improvement, 2026-12-22)
 
 **What changed:** `add_limit` and `add_market` used to return a new `std::vector<Trade>`. Every order that traded paid for a heap allocation for that vector, and a free when the caller dropped it. Now the hot path takes a vector from the caller and appends to it: `book.add_limit(order, trades)`. The caller keeps one vector, calls `clear()` before each order, and passes it in again. `clear()` sets the size to 0 but keeps the memory, so after warm-up no memory is ever requested for trades. The TCP server, the matching engine and both benchmarks use it. The old vector-returning calls are still there as thin wrappers for tests, tools and Python.
@@ -40,7 +67,7 @@ Throughput (`./build/order_book_bench --benchmark_filter=Mixed`, same core, alte
 - **p50 did not change in a way we can measure** (the five runs of each overlap: 91-129 ns before, 87-120 ns after). Orders that rest without trading never allocated a vector, and they are about half the workload.
 - **p90 and p99 dropped ~10% and ~20%**, and throughput rose 18%. As with the order pool, removing allocator calls mostly trims the slower cases.
 - **The max is still VM noise** (0.06 to 0.9 ms in both versions).
-- **0.67 allocations per action are left:** the hash table node for each resting order's id and the `std::map` node when a new price level appears. Next steps: a flat (open addressing) id index, then an array indexed by price.
+- **0.67 allocations per action are left:** the hash table node for each resting order's id and the `std::map` node when a new price level appears. Next steps: a flat (open addressing) id index (done, see above), then an array indexed by price.
 - Note the "before" numbers here are a little faster than the "after" numbers in the order pool table: same code, different day on a shared VM. That is why every comparison reruns both versions side by side.
 
 ## Order pool: no allocation per resting order (improvement, 2026-12-21)

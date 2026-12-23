@@ -4,10 +4,10 @@
 #include <functional>
 #include <map>
 #include <optional>
-#include <unordered_map>
 #include <utility>
 #include <vector>
 
+#include "exchange/id_index.hpp"
 #include "exchange/types.hpp"
 
 namespace exchange {
@@ -21,8 +21,8 @@ namespace exchange {
 //   - all orders live in one pre-allocated array (the "order pool"), and a
 //     level is a doubly linked list threaded through that array by index,
 //     so the oldest order at a price is the level's head,
-//   - an unordered_map from order id to its slot in the pool makes cancel
-//     fast without searching.
+//   - a flat hash table (IdIndex) from order id to its slot in the pool
+//     makes cancel fast without searching.
 //
 // Why the pool: asking the system allocator (malloc / operator new) for
 // memory is slow and its time varies. The first version used std::list,
@@ -33,9 +33,11 @@ namespace exchange {
 // Trades go into a buffer the caller owns and reuses (see add_limit), so
 // matching does not allocate either.
 //
-// The map and hash table still allocate a node per entry. Giving them a
-// std::pmr pool resource cut allocations further but made the book slower,
-// so they stay on the default allocator. See BENCHMARKS.md.
+// The id index used to be a std::unordered_map, which allocates a node per
+// resting order. IdIndex keeps every entry in one pre-sized array instead
+// (see id_index.hpp). The price maps still allocate a node per new price
+// level. Giving them a std::pmr pool resource cut allocations but made the
+// book slower, so they stay on the default allocator. See BENCHMARKS.md.
 class OrderBook {
 public:
     // The id index is a hash table. When it fills up it "rehashes": it
@@ -44,8 +46,8 @@ public:
     // took ~10 ms. Reserving room up front means it never has to grow
     // during trading. The order pool reserves the same number of slots.
     // See BENCHMARKS.md for the before/after numbers.
-    explicit OrderBook(std::size_t expected_orders = 1'000'000) {
-        locations_.reserve(expected_orders);
+    explicit OrderBook(std::size_t expected_orders = 1'000'000)
+        : locations_(expected_orders) {
         pool_.reserve(expected_orders);
     }
 
@@ -103,8 +105,8 @@ public:
 private:
     // Slots are named by their index in pool_. Indexes stay valid when the
     // array grows, pointers would not.
-    using Slot = std::uint32_t;
-    static constexpr Slot kNone = UINT32_MAX;
+    using Slot = IdIndex::Slot;
+    static constexpr Slot kNone = IdIndex::kNone;
 
     // One resting order plus its links to the orders before and after it
     // at the same price. A free slot uses `next` to link the free list.
@@ -143,7 +145,7 @@ private:
 
     Bids bids_;
     Asks asks_;
-    std::unordered_map<OrderId, Slot> locations_;
+    IdIndex locations_;
 };
 
 }  // namespace exchange

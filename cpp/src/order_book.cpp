@@ -72,15 +72,14 @@ void OrderBook::rest(const Order& order, SameSide& same) {
     }
     Slot slot = take_slot(order);
     push_back(same[order.price], slot);
-    locations_[order.id] = slot;
+    locations_.insert(order.id, slot);
 }
 
 bool OrderBook::cancel(OrderId id) {
-    auto found = locations_.find(id);
-    if (found == locations_.end()) {
+    const Slot slot = locations_.find(id);
+    if (slot == kNone) {
         return false;
     }
-    const Slot slot = found->second;
     const Order& order = pool_[slot].order;
 
     auto remove_from = [&](auto& side) {
@@ -96,7 +95,7 @@ bool OrderBook::cancel(OrderId id) {
         remove_from(asks_);
     }
 
-    locations_.erase(found);
+    locations_.erase(id);
     free_slot(slot);
     return true;
 }
