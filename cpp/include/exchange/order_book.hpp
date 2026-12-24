@@ -1,13 +1,12 @@
 #pragma once
 
 #include <cstdint>
-#include <functional>
-#include <map>
 #include <optional>
 #include <utility>
 #include <vector>
 
 #include "exchange/id_index.hpp"
+#include "exchange/price_ladder.hpp"
 #include "exchange/types.hpp"
 
 namespace exchange {
@@ -16,8 +15,9 @@ namespace exchange {
 //   1. Better prices trade first (highest bid, lowest ask).
 //   2. At the same price, the order that arrived first trades first.
 //
-// Built from standard containers plus one small hand-written piece:
-//   - each side is a std::map from price to a "level" (a queue of orders),
+// Built from three small hand-written pieces, each in one flat array:
+//   - each side is a PriceLadder: an array with one level per price tick
+//     (see price_ladder.hpp), and a level is a queue of orders,
 //   - all orders live in one pre-allocated array (the "order pool"), and a
 //     level is a doubly linked list threaded through that array by index,
 //     so the oldest order at a price is the level's head,
@@ -33,11 +33,15 @@ namespace exchange {
 // Trades go into a buffer the caller owns and reuses (see add_limit), so
 // matching does not allocate either.
 //
-// The id index used to be a std::unordered_map, which allocates a node per
-// resting order. IdIndex keeps every entry in one pre-sized array instead
-// (see id_index.hpp). The price maps still allocate a node per new price
-// level. Giving them a std::pmr pool resource cut allocations but made the
-// book slower, so they stay on the default allocator. See BENCHMARKS.md.
+// The id index used to be a std::unordered_map and each side a std::map.
+// Both allocate a node per entry (per resting order, per new price level).
+// IdIndex and PriceLadder keep everything in arrays sized up front, so once
+// the arrays are warm the book makes no heap allocations at all.
+// See BENCHMARKS.md for the before/after numbers of each step.
+//
+// One behaviour that comes from the ladder: a limit order priced more than
+// PriceLadder::kMaxLevels ticks away from the prices already on its side
+// is ignored (a "price band"), because the array can't stretch that far.
 class OrderBook {
 public:
     // The id index is a hash table. When it fills up it "rehashes": it
@@ -116,16 +120,7 @@ private:
         Slot next;
     };
 
-    // Oldest order at this price is head, newest is tail.
-    struct Level {
-        Slot head = kNone;
-        Slot tail = kNone;
-    };
-
-    // Bids are sorted highest first and asks lowest first, so the best
-    // price on either side is always begin().
-    using Bids = std::map<Price, Level, std::greater<Price>>;
-    using Asks = std::map<Price, Level, std::less<Price>>;
+    using Level = PriceLadder::Level;
 
     Slot take_slot(const Order& order);       // from the free list, or a new slot
     void push_back(Level& level, Slot slot);  // newest order at this price
@@ -133,18 +128,17 @@ private:
     void free_slot(Slot slot);                // give it back to the free list
     Quantity level_total(const Level& level) const;
 
-    template <typename OppositeSide, typename Crosses>
-    void match(Order& incoming, OppositeSide& opposite, Crosses crosses,
+    template <typename Crosses>
+    void match(Order& incoming, PriceLadder& opposite, Crosses crosses,
                std::vector<Trade>& trades);
 
-    template <typename SameSide>
-    void rest(const Order& order, SameSide& same);
+    void rest(const Order& order, PriceLadder& same);
 
     std::vector<Node> pool_;
     Slot free_head_ = kNone;  // first free slot, or kNone if all are in use
 
-    Bids bids_;
-    Asks asks_;
+    PriceLadder bids_{true};   // highest price is best
+    PriceLadder asks_{false};  // lowest price is best
     IdIndex locations_;
 };
 

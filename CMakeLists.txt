@@ -45,6 +45,7 @@ FetchContent_MakeAvailable(googletest benchmark)
 enable_testing()
 add_executable(exchange_tests
   cpp/tests/id_index_test.cpp
+  cpp/tests/price_ladder_test.cpp
   cpp/tests/order_book_test.cpp
   cpp/tests/random_compare_test.cpp
   cpp/tests/engine_test.cpp

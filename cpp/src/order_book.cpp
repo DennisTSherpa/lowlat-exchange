@@ -8,17 +8,22 @@ void OrderBook::add_limit(const Order& order, std::vector<Trade>& trades) {
     if (order.quantity == 0 || locations_.contains(order.id)) {
         return;
     }
+    // Make sure the order's side can hold its price before anything trades,
+    // so an order outside the price band is ignored as a whole.
+    PriceLadder& same = order.side == Side::Buy ? bids_ : asks_;
+    if (same.make_room(order.price) == nullptr) {
+        return;
+    }
 
     Order incoming = order;
     if (incoming.side == Side::Buy) {
         // A buy crosses any ask priced at or below its limit.
         match(incoming, asks_, [&](Price ask) { return ask <= incoming.price; }, trades);
-        rest(incoming, bids_);
     } else {
         // A sell crosses any bid priced at or above its limit.
         match(incoming, bids_, [&](Price bid) { return bid >= incoming.price; }, trades);
-        rest(incoming, asks_);
     }
+    rest(incoming, same);
 }
 
 void OrderBook::add_market(const Order& order, std::vector<Trade>& trades) {
@@ -28,24 +33,20 @@ void OrderBook::add_market(const Order& order, std::vector<Trade>& trades) {
 
     Order incoming = order;
     auto any_price = [](Price) { return true; };
-    if (incoming.side == Side::Buy) {
-        match(incoming, asks_, any_price, trades);
-    } else {
-        match(incoming, bids_, any_price, trades);
-    }
+    match(incoming, incoming.side == Side::Buy ? asks_ : bids_, any_price, trades);
     // no rest(): leftover quantity is dropped
 }
 
-template <typename OppositeSide, typename Crosses>
-void OrderBook::match(Order& incoming, OppositeSide& opposite, Crosses crosses,
+template <typename Crosses>
+void OrderBook::match(Order& incoming, PriceLadder& opposite, Crosses crosses,
                       std::vector<Trade>& trades) {
     while (incoming.quantity > 0 && !opposite.empty()) {
-        auto best = opposite.begin();
-        if (!crosses(best->first)) {
+        const Price best = opposite.best();
+        if (!crosses(best)) {
             break;  // the best opposite price is too far away; nothing more trades
         }
 
-        Level& level = best->second;
+        Level& level = *opposite.find(best);
         Slot oldest = level.head;  // oldest order at this price
         Order& resting = pool_[oldest].order;
         Quantity filled = std::min(incoming.quantity, resting.quantity);
@@ -58,21 +59,26 @@ void OrderBook::match(Order& incoming, OppositeSide& opposite, Crosses crosses,
             locations_.erase(resting.id);
             unlink(level, oldest);
             free_slot(oldest);
-            if (level.head == kNone) {
-                opposite.erase(best);
+            if (level.empty()) {
+                opposite.on_emptied(best);
             }
         }
     }
 }
 
-template <typename SameSide>
-void OrderBook::rest(const Order& order, SameSide& same) {
+// add_limit already called make_room for this price, so find() succeeds.
+void OrderBook::rest(const Order& order, PriceLadder& same) {
     if (order.quantity == 0) {
         return;  // fully filled, nothing left to rest
     }
+    Level& level = *same.find(order.price);
+    const bool was_empty = level.empty();
     Slot slot = take_slot(order);
-    push_back(same[order.price], slot);
+    push_back(level, slot);
     locations_.insert(order.id, slot);
+    if (was_empty) {
+        same.on_filled(order.price);
+    }
 }
 
 bool OrderBook::cancel(OrderId id) {
@@ -81,18 +87,13 @@ bool OrderBook::cancel(OrderId id) {
         return false;
     }
     const Order& order = pool_[slot].order;
+    const Price price = order.price;
+    PriceLadder& side = order.side == Side::Buy ? bids_ : asks_;
 
-    auto remove_from = [&](auto& side) {
-        auto level = side.find(order.price);
-        unlink(level->second, slot);
-        if (level->second.head == kNone) {
-            side.erase(level);
-        }
-    };
-    if (order.side == Side::Buy) {
-        remove_from(bids_);
-    } else {
-        remove_from(asks_);
+    Level& level = *side.find(price);
+    unlink(level, slot);
+    if (level.empty()) {
+        side.on_emptied(price);
     }
 
     locations_.erase(id);
@@ -159,36 +160,24 @@ Quantity OrderBook::level_total(const Level& level) const {
 
 std::optional<Price> OrderBook::best_bid() const {
     if (bids_.empty()) return std::nullopt;
-    return bids_.begin()->first;
+    return bids_.best();
 }
 
 std::optional<Price> OrderBook::best_ask() const {
     if (asks_.empty()) return std::nullopt;
-    return asks_.begin()->first;
+    return asks_.best();
 }
 
 Quantity OrderBook::volume_at(Side side, Price price) const {
-    auto sum = [&](const auto& book_side) -> Quantity {
-        auto level = book_side.find(price);
-        if (level == book_side.end()) return 0;
-        return level_total(level->second);
-    };
-    return side == Side::Buy ? sum(bids_) : sum(asks_);
+    const Level* level = (side == Side::Buy ? bids_ : asks_).find(price);
+    return level == nullptr ? 0 : level_total(*level);
 }
 
 std::vector<std::pair<Price, Quantity>> OrderBook::depth(Side side, std::size_t levels) const {
     std::vector<std::pair<Price, Quantity>> result;
-    auto collect = [&](const auto& book_side) {
-        for (const auto& [price, level] : book_side) {
-            if (result.size() == levels) break;
-            result.emplace_back(price, level_total(level));
-        }
-    };
-    if (side == Side::Buy) {
-        collect(bids_);
-    } else {
-        collect(asks_);
-    }
+    (side == Side::Buy ? bids_ : asks_).for_each_level(levels, [&](Price price, const Level& level) {
+        result.emplace_back(price, level_total(level));
+    });
     return result;
 }
 

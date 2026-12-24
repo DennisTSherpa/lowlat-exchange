@@ -21,6 +21,33 @@ cmake --build build
 
 The workload is fixed by a random seed (see `cpp/bench/workload.hpp`). It is about 70% new limit orders within ±50 ticks of a mid price and 30% cancels of recent orders. Roughly half the orders trade.
 
+## Array-indexed price levels (improvement, 2026-12-24)
+
+**What changed:** each side of the book was a `std::map<Price, Level>`, a balanced tree. Opening a new price level allocated a tree node, and finding a price walked down the tree. Now each side is a [`PriceLadder`](cpp/include/exchange/price_ladder.hpp): one array with an entry per price tick, so the level at price `p` is `levels[p - base]`.
+
+- **Best price:** remembered in a variable. When the best level empties, step one tick at a time away from the market to the next non-empty level. A count of non-empty levels says when the side is empty, so the walk always finds one.
+- **Window:** the array starts at 4,096 ticks per side, centred on the first order's price. A price outside it doubles the array towards that price (copying the old levels across), or, if the side is empty, just moves the window. Both are rare after warm-up.
+- **Price band:** a price more than 4,194,304 ticks (`kMaxLevels`, at most 32 MB per side) from its side's window is ignored, like a zero-quantity order. Real venues reject far-away prices too.
+
+**Same method as before** (4-vCPU shared cloud VM, 1,000,000 actions, `taskset -c 2`, old and new binaries run alternately five times, middle value of each column). Today's VM was faster than yesterday's, so both versions were rerun side by side:
+
+| Version | allocations per action | p50 | p90 | p99 | p99.9 |
+|---------|-----------------------|-----|-----|-----|-------|
+| `std::map` per side (before) | 0.24 | 61 ns | 101 ns | 185 ns | 378 ns |
+| **price ladder (after)** | **0** | **47 ns** | **85 ns** | **164 ns** | **350 ns** |
+
+The five runs did not overlap at p50 (61-62 ns before, 47-48 ns after). The max was VM noise in both (26 µs to 0.24 ms).
+
+Throughput (`./build/order_book_bench --benchmark_min_time=0.2s`, same core, alternated three times, middle run): mixed workload 23.1 → 27.4 million actions/s (+19%), resting-only adds 24.2 → 29.0 million/s (+20%).
+
+### What these numbers say
+
+- **The book now makes no heap allocations while trading**, measured over a million actions (from 1.63 per action at the start of this series). The ~22 ns clock read is included in every sample, so the book's own median is about 25 ns.
+- **p50 improved ~23%, the tail less (~7-15%).** Finding a level is now one array index instead of a tree walk, which helps every order. The remaining slow cases are mostly cache misses into the 32 MB id index and order pool.
+- **Trade-off: sparse books.** If the best level empties and the next order is far away, the walk steps over every empty tick in between (the randomized test checks 60,000-tick gaps for correctness). Near the market levels are dense, so in this workload the walk is a step or two. A real fix for sparse books would be a bitmap of non-empty levels, kept as an idea for later.
+- **Trade-off: memory.** 4,096 levels × 8 bytes × 2 sides = 64 KB up front, more if prices spread out.
+- **Use the `--benchmark_min_time` flag.** Each benchmark iteration builds a fresh book (32 MB id index) with the timer paused. A faster book means more iterations, so with the default time setting the run can take many minutes of untimed setup.
+
 ## Flat id index: open addressing (improvement, 2026-12-23)
 
 **What changed:** the book finds a resting order by id (for cancel and when a fill removes it) through a hash table. It used to be `std::unordered_map<OrderId, Slot>`, which allocates one heap node per entry and frees it on removal. Now it is [`IdIndex`](cpp/include/exchange/id_index.hpp): one array of `{id, slot}` entries, sized up front to at least twice the expected number of orders and a power of two.
@@ -42,7 +69,7 @@ Throughput (`./build/order_book_bench --benchmark_filter=Mixed`, same core, alte
 
 ### What these numbers say
 
-- **Allocations per action fell from 0.67 to 0.24.** What is left is the `std::map` node created when an order opens a new price level. Next step: an array indexed by price.
+- **Allocations per action fell from 0.67 to 0.24.** What is left is the `std::map` node created when an order opens a new price level. Next step: an array indexed by price (done, see above).
 - **The hash function mattered more than the allocation.** The first version multiplied the id by a large constant to scatter ids evenly ("Fibonacci hashing"). With a 1,000,000-order reservation the array is 32 MB, and scattered ids meant nearly every lookup was a cache miss: it was *slower* than `std::unordered_map` (p50 190 ns vs 133 ns). Using `id & mask` keeps ids that arrive close together in neighbouring entries, so they share cache lines. `std::hash<uint64_t>` is also the identity in common standard libraries, which is partly why the old map did well.
 - **Trade-off:** `id & mask` is fast for ids that count up, which is how this workload, the simulator and most venues assign them. Ids chosen to collide (all multiples of the array size) would make walks long. Here clients pick their own ids; a real venue would assign ids itself, which removes that risk.
 - **p99.9 dropped the most (~2.7x).** The old map's slow tail came from allocator calls and from chasing node pointers spread around the heap.

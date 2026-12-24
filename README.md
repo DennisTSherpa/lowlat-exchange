@@ -63,8 +63,8 @@ Every trade happens at the price of the order that was already waiting (the *mak
 ### Data structures ([`order_book.hpp`](cpp/include/exchange/order_book.hpp))
 
 ```
-bids:  std::map<price, level>   sorted high → low, best bid = begin()
-asks:  std::map<price, level>   sorted low → high, best ask = begin()
+bids:  PriceLadder: array, one level per price tick, best bid remembered
+asks:  PriceLadder: array, one level per price tick, best ask remembered
 level: {head, tail} of a linked list of orders, oldest first
 pool:  std::vector<order + prev/next index>   every resting order lives here
 index: flat hash table (IdIndex), order id → slot in pool, for fast cancel
@@ -78,6 +78,7 @@ index: flat hash table (IdIndex), order id → slot in pool, for fast cancel
 - **Orders live in a pre-allocated pool.** Instead of a `std::list` (one heap allocation per order), every order sits in one array reserved up front. The orders at a price are linked to each other by array index, and a freed slot goes on a free list so the next order reuses it. Resting an order no longer calls the allocator, which cut p99 latency by ~15%. See [BENCHMARKS.md](BENCHMARKS.md#order-pool-no-allocation-per-resting-order-improvement-2026-12-21).
 - **Trades go into a buffer the caller reuses.** `book.add_limit(order, trades)` appends the trades to a vector the caller owns. The caller calls `trades.clear()` before each order, which empties the vector but keeps its memory, so matching never asks for new memory after warm-up. Returning a fresh `std::vector<Trade>` instead cost one heap allocation per order that traded. This cut p99 latency by ~20% and raised throughput ~18%. See [BENCHMARKS.md](BENCHMARKS.md#reusable-trade-buffer-no-allocation-for-trades-improvement-2026-12-22). The simpler `trades = book.add_limit(order)` still works for tests and Python.
 - **The id index is one flat array.** `std::unordered_map` stores each entry in its own heap node, so every resting order cost an allocation. [`IdIndex`](cpp/include/exchange/id_index.hpp) is a small hash table that keeps all entries in one array sized up front: an id starts at position `id & (size - 1)` and, if that is taken, moves to the next free position (*linear probing*). Removal shifts the following entries back so no lookup ever stops early. Order ids are mostly sequential, so neighbouring ids sit next to each other in memory and stay in cache. This cut allocations per action from 0.67 to 0.24, p99 latency by ~35% and raised throughput ~33%. See [BENCHMARKS.md](BENCHMARKS.md#flat-id-index-open-addressing-improvement-2026-12-23).
+- **Each side is an array indexed by price.** A `std::map` allocates a tree node for every new price level and walks a tree to find one. [`PriceLadder`](cpp/include/exchange/price_ladder.hpp) keeps one entry per tick in an array, so the level at price `p` is `levels[p - base]`. The best price is kept in a variable; when its level empties, the ladder steps one tick at a time to the next non-empty level, which near the market is a step or two away. The array covers a window of prices that grows (doubles) if an order lands outside it; a price more than ~4 million ticks away is ignored as outside the price band. With this the book makes **no heap allocations at all** while trading, p50 latency fell ~23% and throughput rose ~19%. See [BENCHMARKS.md](BENCHMARKS.md#array-indexed-price-levels-improvement-2026-12-24).
 - **Room is reserved up front** in the id index, so it never has to resize in the middle of trading. Resizing once took 10 ms; see [BENCHMARKS.md](BENCHMARKS.md#milestone-2-no-hash-table-resize-during-trading) for how that was found.
 
 ## Matching engine and event log
