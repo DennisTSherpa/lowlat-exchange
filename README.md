@@ -31,6 +31,7 @@ cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
 cmake --build build
 ctest --test-dir build --output-on-failure
 ./build/latency
+./build/queue_latency 1000000 1 2   # thread hand-off, threads pinned to cores 1 and 2
 ./build/record_session session.bin && ./build/replay_session session.bin
 
 # end to end over TCP (two terminals)
@@ -111,6 +112,20 @@ load_client ──22-byte request──► exchange_server ──► MatchingEng
 - **`TCP_NODELAY`** turns off Nagle's algorithm, which would otherwise hold small messages back for a short while to batch them up.
 - **Busy-polling (`--busy-poll`)** removes the biggest cost left on the path. With a normal (blocking) socket, a thread waiting in `read()` is put to sleep, and when a message arrives the kernel has to wake it and schedule it back onto a CPU, which takes ~10 µs. With busy-polling the socket is made non-blocking (`O_NONBLOCK`), so `read()` returns straight away with `EAGAIN` when nothing has arrived, and the thread just calls it again in a loop. The thread never sleeps, so there's nothing to wake up. The price is one CPU core at 100% per spinning thread. In code it is one `fcntl` call plus treating `EAGAIN` as "try again" in `read_exact`/`write_exact`. Round trip: **~28 µs → ~7 µs** median ([numbers](BENCHMARKS.md#busy-poll-order-entry-improvement-2026-12-17)).
 - **Invalid requests are rejected:** unknown message types or sides, zero quantity, duplicate ids, and cancels of orders that aren't in the book.
+
+## Passing messages between threads: lock-free SPSC queue
+
+A real exchange splits work across threads: one reads the network, one runs the matching engine, one writes the log. Each pair needs a queue, and the obvious one (a `std::mutex` around a buffer, with a condition variable to wake the reader) is slow: locking costs time, and a sleeping thread takes ~10 µs to wake.
+
+[`SpscQueue`](cpp/include/exchange/spsc_queue.hpp) is about 60 lines and uses no locks. It works because there is exactly **one producer and one consumer** (SPSC):
+
+- A fixed array of slots (a power of two, so `index % size` is `index & (size - 1)`). Nothing is allocated after construction.
+- Two counters: `tail` (items pushed, written only by the producer) and `head` (items popped, written only by the consumer). The queue holds `tail - head` items.
+- **Push:** if not full, write the slot, then store `tail + 1` with `memory_order_release`. **Pop:** load `tail` with `memory_order_acquire`; if it is ahead of `head`, read the slot, then store `head + 1`. Release/acquire is the guarantee that a reader who sees the new counter also sees the slot that was written before it.
+- `head` and `tail` sit on **separate 64-byte cache lines**, so the two cores don't keep stealing one line from each other (false sharing).
+- Each side keeps a **private copy of the other side's counter** and only re-reads the shared one when the copy says "full" (or "empty"). This roughly doubled throughput.
+
+Measured with [`queue_latency`](cpp/bench/queue_latency.cpp) (two threads pinned to two cores, ping-pong): round trip **~23 µs** with mutex + condition variable, **~4 µs** with mutex + spinning, **~0.6-0.9 µs** lock-free; one-way throughput **~4 → ~6 → ~40 million messages/s** ([numbers](BENCHMARKS.md#lock-free-spsc-queue-improvement-2026-12-25)). The queue is not wired into the server yet; that is the next step (network thread → queue → engine thread).
 
 ## Python: simulator and market-making backtest
 
@@ -197,23 +212,24 @@ browser ──polls /api/state 4× a second──► server.py ──► simulat
 - **Randomized comparison** (limit orders, market orders and cancels) ([`random_compare_test.cpp`](cpp/tests/random_compare_test.cpp)): a slow [reference book](cpp/tests/reference_book.hpp) that just scans a flat list is easy to check by eye. The test sends 100,000 random orders and cancels to both books and checks they agree after every step. If the real book swapped "oldest first" for "newest first", this test would catch it within a few dozen steps.
 - **Replay test** ([`engine_test.cpp`](cpp/tests/engine_test.cpp)) records 20,000 random events, replays them into a fresh engine, and checks that the trades and the final book are identical.
 - **Network tests** ([`tcp_test.cpp`](cpp/tests/tcp_test.cpp)) start a real server on a random local port, talk to it with the client, and check every response and the final book, in every blocking/busy-poll combination. A 2,000-request busy-poll test checks each response against the engine called directly.
+- **Queue tests** ([`spsc_queue_test.cpp`](cpp/tests/spsc_queue_test.cpp)) check first-in-first-out order, full and empty, wrap-around, and run a real producer and consumer thread through a tiny queue (2,000,000 numbers in order; 500,000 structs never seen half-written). They also pass under ThreadSanitizer (`-fsanitize=thread`), which reports data races.
 - **Python tests** ([`test_python.py`](python/tests/test_python.py)) check the bindings, that the simulator repeats exactly for a given seed, the market maker's cash, inventory and fee accounting on hand-worked examples, the position limit under latency, and the Sharpe and drawdown formulas.
 - **Web tests** ([`test_web.py`](python/tests/test_web.py)) check the ladder ordering, that the book stays a steady size, order validation, and the real HTTP endpoints.
 - **CI** runs every test with GCC, with Clang, and under AddressSanitizer and UndefinedBehaviorSanitizer, which catch memory bugs.
 
 ## Performance
 
-See [BENCHMARKS.md](BENCHMARKS.md). On a shared cloud VM, the current median is **~117 ns per operation**, p99 is **~470 ns**, and the worst case is **under 2 ms** (down from 10 ms). A full round trip over TCP takes **~28 µs** with blocking sockets and **~7 µs** with busy-polling, and almost all of that is the operating system, not the matching.
+See [BENCHMARKS.md](BENCHMARKS.md). On a shared cloud VM, the current median is **~47 ns per operation** (including ~22 ns to read the clock), p99 is **~164 ns**, and the book makes **no heap allocations** while trading. A full round trip over TCP takes **~28 µs** with blocking sockets and **~7 µs** with busy-polling, and almost all of that is the operating system, not the matching. Handing a message to another thread through the lock-free queue takes a few hundred nanoseconds.
 
 We report percentiles, not averages. In trading the slow outliers matter most, because the one slow order is the one that misses the trade.
 
 ## Layout
 
 ```
-cpp/include/exchange/   headers (types, order book, event log, matching engine, wire format, TCP)
+cpp/include/exchange/   headers (types, order book, event log, matching engine, wire format, TCP, SPSC queue)
 cpp/src/                implementation
 cpp/tests/              unit tests, reference book, randomized comparison test
-cpp/bench/              Google Benchmark + latency percentile tool
+cpp/bench/              Google Benchmark, latency percentile tool, thread hand-off benchmark
 cpp/tools/              exchange_server, load_client, record_session, replay_session
 python/bindings/        pybind11 module exposing the order book
 python/sim/             market simulator

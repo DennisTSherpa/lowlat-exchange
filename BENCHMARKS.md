@@ -9,6 +9,7 @@ cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
 cmake --build build
 ./build/latency            # per-operation latency percentiles, 1,000,000 actions
 ./build/order_book_bench   # Google Benchmark throughput
+./build/queue_latency 1000000 1 2   # thread hand-off, threads pinned to cores 1 and 2
 
 # end to end over TCP (two terminals)
 ./build/exchange_server 9000
@@ -20,6 +21,29 @@ cmake --build build
 ```
 
 The workload is fixed by a random seed (see `cpp/bench/workload.hpp`). It is about 70% new limit orders within ±50 ticks of a mid price and 30% cancels of recent orders. Roughly half the orders trade.
+
+## Lock-free SPSC queue (improvement, 2026-12-25)
+
+**What changed:** new [`SpscQueue`](cpp/include/exchange/spsc_queue.hpp), a fixed-size single-producer single-consumer queue with no locks (two atomic counters with release/acquire, counters on separate cache lines, each side caching the other's counter). It is the building block for splitting the server into a network thread and an engine thread. New benchmark [`queue_latency`](cpp/bench/queue_latency.cpp) compares it with two mutex queues that use the same ring buffer, so only the way the threads coordinate differs.
+
+**Method:** 4-vCPU shared cloud VM, threads pinned to cores 1 and 2 (`./build/queue_latency 1000000 1 2`), three runs. Round trip = thread A sends a number, thread B sends it back over a second queue (two hand-offs). Throughput = 10,000,000 numbers one way. Range over the three runs:
+
+| Queue | round trip p50 | p99 | p99.9 | one-way throughput |
+|-------|----------------|-----|-------|--------------------|
+| mutex + condition variable (receiver sleeps) | 22.7-23.1 µs | 40-42 µs | 65-80 µs | 3.6-3.9 M/s |
+| mutex + spinning | 3.5-5.4 µs | 28-30 µs | 42-49 µs | 4.9-6.4 M/s |
+| lock-free, no cached counters (tried, see below) | 0.93-1.06 µs | 1.4-1.6 µs | ~12 µs | 14.8-20.5 M/s |
+| **lock-free SPSC** | **0.59-0.93 µs** | **0.78-1.25 µs** | **7-12 µs** | **33.6-44.0 M/s** |
+
+The max was VM noise for every queue (0.1-2 ms).
+
+### What these numbers say
+
+- **Sleeping is the big cost.** The condition-variable queue's ~23 µs round trip is two thread wake-ups, the same effect busy-polling removed from TCP order entry.
+- **Locks are the next cost, mostly in the tail.** Spinning on a mutex queue brings the median to ~4 µs, but p99 stays near 30 µs: when both threads want the lock, one waits, and sometimes the operating system parks it.
+- **Lock-free: ~25x faster median than the textbook queue, ~6x faster than spinning on a mutex, and the p99 is ~30x lower than the mutex queues.** One hand-off is about half a round trip, ~300-450 ns here. Most of that is the cache line carrying the counter moving between the two cores, which is slow on a virtual machine; on a dedicated server it is typically closer to 100 ns.
+- **Caching the other side's counter roughly doubled throughput** (~18 → ~38 M/s) and cut the median round trip ~30%. Without it, every push reads the consumer's cache line and every pop reads the producer's, so the line bounces between cores on every call.
+- **Cost:** both threads spin at 100% of a core while waiting, like busy-polling.
 
 ## Array-indexed price levels (improvement, 2026-12-24)
 

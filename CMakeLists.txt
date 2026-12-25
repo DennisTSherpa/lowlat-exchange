@@ -49,7 +49,8 @@ add_executable(exchange_tests
   cpp/tests/order_book_test.cpp
   cpp/tests/random_compare_test.cpp
   cpp/tests/engine_test.cpp
-  cpp/tests/tcp_test.cpp)
+  cpp/tests/tcp_test.cpp
+  cpp/tests/spsc_queue_test.cpp)
 find_package(Threads REQUIRED)
 target_link_libraries(exchange_tests PRIVATE exchange GTest::gtest_main Threads::Threads)
 include(GoogleTest)
@@ -61,6 +62,9 @@ target_link_libraries(order_book_bench PRIVATE exchange benchmark::benchmark)
 
 add_executable(latency cpp/bench/latency.cpp)
 target_link_libraries(latency PRIVATE exchange)
+
+add_executable(queue_latency cpp/bench/queue_latency.cpp)
+target_link_libraries(queue_latency PRIVATE exchange Threads::Threads)
 
 # --- Command-line tools ------------------------------------------------------
 add_executable(record_session cpp/tools/record_session.cpp)

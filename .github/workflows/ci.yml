@@ -38,6 +38,9 @@ jobs:
       - name: Latency smoke run
         if: matrix.name == 'Release (GCC)'
         run: ./build/latency 200000
+      - name: Thread hand-off smoke run
+        if: matrix.name == 'Release (GCC)'
+        run: ./build/queue_latency 100000
       - name: Determinism check (record, replay, compare)
         if: matrix.name == 'Release (GCC)'
         run: |
