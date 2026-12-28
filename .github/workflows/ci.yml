@@ -66,6 +66,15 @@ jobs:
           sleep 1
           ./build/load_client --busy-poll 9001 50000
           kill $SERVER_PID
+      - name: TCP end-to-end run with the engine on its own thread
+        if: matrix.name == 'Release (GCC)'
+        run: |
+          ./build/exchange_server --engine-thread 9002 &
+          SERVER_PID=$!
+          sleep 1
+          ./build/load_client --busy-poll 9002 50000
+          ./build/load_client --busy-poll --window 64 9002 200000
+          kill $SERVER_PID
       - name: Python tests
         if: matrix.name != 'Sanitizers (ASan + UBSan)'
         run: PYTHONPATH=build/python python -m unittest discover -s python/tests -v

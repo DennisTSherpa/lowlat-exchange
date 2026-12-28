@@ -1,5 +1,8 @@
 #include "exchange/tcp.hpp"
 
+#include "exchange/cpu.hpp"
+#include "exchange/spsc_queue.hpp"
+
 #include <arpa/inet.h>
 #include <fcntl.h>
 #include <netinet/in.h>
@@ -9,7 +12,11 @@
 
 #include <cerrno>
 #include <cstring>
+#include <atomic>
+#include <exception>
+#include <memory>
 #include <stdexcept>
+#include <thread>
 
 namespace exchange {
 
@@ -101,7 +108,7 @@ wire::Response handle_request(MatchingEngine& engine, const Event& request,
     return response;
 }
 
-TcpServer::TcpServer(std::uint16_t port, bool busy_poll) : busy_poll_(busy_poll) {
+TcpServer::TcpServer(std::uint16_t port, const ServerOptions& options) : options_(options) {
     listen_fd_ = ::socket(AF_INET, SOCK_STREAM, 0);
     if (listen_fd_ < 0) fail("socket");
 
@@ -135,30 +142,122 @@ std::size_t TcpServer::serve_one_client(MatchingEngine& engine) {
     int client = ::accept(listen_fd_, nullptr, nullptr);
     if (client < 0) fail("accept");
     // Waiting for a client to connect still blocks; only the message loop spins.
-    try {
-        set_no_delay(client);
-        if (busy_poll_) set_non_blocking(client);
-    } catch (...) {
-        ::close(client);
-        throw;
-    }
-
     std::size_t handled = 0;
     try {
-        wire::RequestBytes request{};
-        std::vector<Trade> trades;
-        trades.reserve(64);
-        while (read_exact(client, request.data(), request.size())) {
-            wire::Response response = handle_request(engine, wire::decode_request(request), trades);
-            wire::ResponseBytes reply = wire::encode(response);
-            write_exact(client, reply.data(), reply.size());
-            ++handled;
-        }
+        set_no_delay(client);
+        if (options_.busy_poll || options_.engine_thread) set_non_blocking(client);
+        if (!pin_this_thread(options_.network_core)) throw std::runtime_error("could not pin network thread");
+        handled = options_.engine_thread ? serve_with_engine_thread(client, engine)
+                                         : serve_on_this_thread(client, engine);
     } catch (...) {
         ::close(client);
         throw;
     }
     ::close(client);
+    return handled;
+}
+
+// One thread does everything: read a request, match it, write the response.
+std::size_t TcpServer::serve_on_this_thread(int client, MatchingEngine& engine) {
+    std::size_t handled = 0;
+    wire::RequestBytes request{};
+    std::vector<Trade> trades;
+    trades.reserve(64);
+    while (read_exact(client, request.data(), request.size())) {
+        wire::Response response = handle_request(engine, wire::decode_request(request), trades);
+        wire::ResponseBytes reply = wire::encode(response);
+        write_exact(client, reply.data(), reply.size());
+        ++handled;
+    }
+    return handled;
+}
+
+// Two threads, two queues (see ServerOptions in tcp.hpp).
+std::size_t TcpServer::serve_with_engine_thread(int client, MatchingEngine& engine) {
+    // On the heap because each queue holds 1,024 slots; created once per client.
+    constexpr std::size_t kSlots = 1024;
+    auto requests = std::make_unique<SpscQueue<Event, kSlots>>();
+    auto responses = std::make_unique<SpscQueue<wire::Response, kSlots>>();
+    std::atomic<bool> stop{false};
+    std::exception_ptr engine_error;
+
+    std::thread engine_thread([&] {
+        try {
+            if (!pin_this_thread(options_.engine_core)) throw std::runtime_error("could not pin engine thread");
+            std::vector<Trade> trades;
+            trades.reserve(64);
+            Event request{};
+            while (!stop.load(std::memory_order_relaxed)) {
+                if (!requests->try_pop(request)) continue;  // spin until a request arrives
+                wire::Response response = handle_request(engine, request, trades);
+                while (!responses->try_push(response)) {}   // spin if the network thread is behind
+            }
+        } catch (...) {
+            engine_error = std::current_exception();
+            stop.store(true);
+        }
+    });
+
+    // Network thread (this one). The socket is non-blocking, so read()
+    // returns whatever bytes have arrived (none, part of a message, or many
+    // messages) without waiting. Reading up to 4 KB per call means one system
+    // call can bring in many pipelined requests. Bytes of an unfinished
+    // request stay at the front of `in` until the rest arrives.
+    // Responses popped in one pass are likewise sent with one write().
+    constexpr std::size_t kBatch = 4096 / wire::kRequestSize;  // requests per read
+    std::vector<std::uint8_t> in(kBatch * wire::kRequestSize);
+    std::vector<std::uint8_t> out(kBatch * wire::kResponseSize);
+    std::size_t have = 0;       // bytes waiting in `in`
+    std::size_t handled = 0;
+    std::size_t in_flight = 0;  // requests queued whose responses are not sent yet
+    bool client_done = false;   // the client closed its side
+    try {
+        while (!stop.load(std::memory_order_relaxed)) {
+            // Only read when there is room for the responses of what we read.
+            if (!client_done && in_flight < kSlots - kBatch) {
+                ssize_t n = ::read(client, in.data() + have, in.size() - have);
+                if (n > 0) {
+                    have += static_cast<std::size_t>(n);
+                    std::size_t used = 0;
+                    while (have - used >= wire::kRequestSize) {
+                        wire::RequestBytes bytes;
+                        std::memcpy(bytes.data(), in.data() + used, bytes.size());
+                        Event request = wire::decode_request(bytes);
+                        while (!requests->try_push(request) && !stop.load()) {}
+                        ++in_flight;
+                        used += wire::kRequestSize;
+                    }
+                    std::memmove(in.data(), in.data() + used, have - used);  // keep the partial one
+                    have -= used;
+                } else if (n == 0) {
+                    if (have != 0) throw std::runtime_error("connection closed in the middle of a message");
+                    client_done = true;
+                } else if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+                    fail("read");
+                }
+            }
+            std::size_t ready = 0;
+            wire::Response response;
+            while (ready < kBatch && responses->try_pop(response)) {
+                wire::ResponseBytes reply = wire::encode(response);
+                std::memcpy(out.data() + ready * wire::kResponseSize, reply.data(), reply.size());
+                ++ready;
+            }
+            if (ready > 0) {
+                write_exact(client, out.data(), ready * wire::kResponseSize);
+                in_flight -= ready;
+                handled += ready;
+            }
+            if (client_done && in_flight == 0) break;
+        }
+    } catch (...) {
+        stop.store(true);
+        engine_thread.join();
+        throw;
+    }
+    stop.store(true);
+    engine_thread.join();
+    if (engine_error) std::rethrow_exception(engine_error);
     return handled;
 }
 
@@ -191,14 +290,42 @@ TcpClient::~TcpClient() {
 }
 
 wire::Response TcpClient::send(const Event& request) {
+    send_only(request);
+    return receive();
+}
+
+void TcpClient::send_only(const Event& request) {
     wire::RequestBytes bytes = wire::encode(request);
     write_exact(fd_, bytes.data(), bytes.size());
+}
 
+wire::Response TcpClient::receive() {
     wire::ResponseBytes reply{};
     if (!read_exact(fd_, reply.data(), reply.size())) {
         throw std::runtime_error("server closed the connection");
     }
     return wire::decode_response(reply);
+}
+
+void TcpClient::send_batch(const Event* requests, std::size_t n) {
+    batch_.resize(n * wire::kRequestSize);
+    for (std::size_t i = 0; i < n; ++i) {
+        wire::RequestBytes bytes = wire::encode(requests[i]);
+        std::memcpy(batch_.data() + i * wire::kRequestSize, bytes.data(), bytes.size());
+    }
+    write_exact(fd_, batch_.data(), batch_.size());
+}
+
+void TcpClient::receive_batch(wire::Response* responses, std::size_t n) {
+    batch_.resize(n * wire::kResponseSize);
+    if (n > 0 && !read_exact(fd_, batch_.data(), batch_.size())) {
+        throw std::runtime_error("server closed the connection");
+    }
+    for (std::size_t i = 0; i < n; ++i) {
+        wire::ResponseBytes bytes;
+        std::memcpy(bytes.data(), batch_.data() + i * wire::kResponseSize, bytes.size());
+        responses[i] = wire::decode_response(bytes);
+    }
 }
 
 }  // namespace exchange

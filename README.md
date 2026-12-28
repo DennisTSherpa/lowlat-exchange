@@ -38,6 +38,7 @@ ctest --test-dir build --output-on-failure
 ./build/exchange_server 9000 server.bin
 ./build/load_client 9000 200000
 # add --busy-poll to both commands to spin instead of sleeping (faster, uses a full core each)
+# or: exchange_server --engine-thread 9000 and load_client --busy-poll --window 64 9000 1000000
 ```
 
 GoogleTest, Google Benchmark and pybind11 are downloaded automatically the first time you run CMake.
@@ -125,7 +126,24 @@ A real exchange splits work across threads: one reads the network, one runs the 
 - `head` and `tail` sit on **separate 64-byte cache lines**, so the two cores don't keep stealing one line from each other (false sharing).
 - Each side keeps a **private copy of the other side's counter** and only re-reads the shared one when the copy says "full" (or "empty"). This roughly doubled throughput.
 
-Measured with [`queue_latency`](cpp/bench/queue_latency.cpp) (two threads pinned to two cores, ping-pong): round trip **~23 µs** with mutex + condition variable, **~4 µs** with mutex + spinning, **~0.6-0.9 µs** lock-free; one-way throughput **~4 → ~6 → ~40 million messages/s** ([numbers](BENCHMARKS.md#lock-free-spsc-queue-improvement-2026-12-25)). The queue is not wired into the server yet; that is the next step (network thread → queue → engine thread).
+Measured with [`queue_latency`](cpp/bench/queue_latency.cpp) (two threads pinned to two cores, ping-pong): round trip **~23 µs** with mutex + condition variable, **~4 µs** with mutex + spinning, **~0.6-0.9 µs** lock-free; one-way throughput **~4 → ~6 → ~40 million messages/s** ([numbers](BENCHMARKS.md#lock-free-spsc-queue-improvement-2026-12-25)).
+
+### Engine on its own thread (`--engine-thread`)
+
+```
+network thread: socket ─► request queue ─►  engine thread  ─► response queue ─► socket
+```
+
+With `exchange_server --engine-thread` the server uses two threads joined by two `SpscQueue`s ([`tcp.cpp`](cpp/src/tcp.cpp), `serve_with_engine_thread`):
+
+- **Network thread:** busy-polls a non-blocking socket. Each `read()` takes up to 4 KB, so one system call can bring in many requests; it cuts them into 22-byte requests (keeping a half-arrived one for next time) and pushes them onto the request queue. In the same loop it pops finished responses and sends all of them with **one** `write()`.
+- **Engine thread:** pops a request, matches it, pushes the response. It never makes a system call, so its core's caches hold only the order book.
+- **Back-pressure:** the network thread stops reading once ~840 requests are in flight, so the queues (1,024 slots each) can never overflow.
+- **CPU pinning** (`--pin-network N`, `--pin-engine N`, and `load_client --pin N`, [`cpu.hpp`](cpp/include/exchange/cpu.hpp)) keeps each spinning thread on its own core.
+
+`load_client --window 64` sends 64 requests in one `write()` before reading their responses (pipelining) and reports requests per second.
+
+**Result, honestly:** with one request at a time, the extra thread doesn't help: round-trip latency stays ~3-6 µs, the same as the single-thread busy-poll server, because each request now makes two extra core-to-core hops. With pipelining, throughput goes from **~0.4 to ~5 million requests/s** (about 12x). Most of that comes from batching system calls (one read and one write per batch instead of per request), which this design makes natural; the single-thread loop still reads one request per call. Pinning made no clear difference on this 4-vCPU VM ([numbers](BENCHMARKS.md#engine-thread-behind-the-tcp-server-improvement-2026-12-28)).
 
 ## Python: simulator and market-making backtest
 
@@ -219,14 +237,14 @@ browser ──polls /api/state 4× a second──► server.py ──► simulat
 
 ## Performance
 
-See [BENCHMARKS.md](BENCHMARKS.md). On a shared cloud VM, the current median is **~47 ns per operation** (including ~22 ns to read the clock), p99 is **~164 ns**, and the book makes **no heap allocations** while trading. A full round trip over TCP takes **~28 µs** with blocking sockets and **~7 µs** with busy-polling, and almost all of that is the operating system, not the matching. Handing a message to another thread through the lock-free queue takes a few hundred nanoseconds.
+See [BENCHMARKS.md](BENCHMARKS.md). On a shared cloud VM, the current median is **~47 ns per operation** (including ~22 ns to read the clock), p99 is **~164 ns**, and the book makes **no heap allocations** while trading. A full round trip over TCP takes **~28 µs** with blocking sockets and **~3-7 µs** with busy-polling, and almost all of that is the operating system, not the matching. Handing a message to another thread through the lock-free queue takes a few hundred nanoseconds. With the engine on its own thread and pipelined requests, one TCP connection carries **~5 million requests/s**.
 
 We report percentiles, not averages. In trading the slow outliers matter most, because the one slow order is the one that misses the trade.
 
 ## Layout
 
 ```
-cpp/include/exchange/   headers (types, order book, event log, matching engine, wire format, TCP, SPSC queue)
+cpp/include/exchange/   headers (types, order book, event log, matching engine, wire format, TCP, SPSC queue, CPU pinning)
 cpp/src/                implementation
 cpp/tests/              unit tests, reference book, randomized comparison test
 cpp/bench/              Google Benchmark, latency percentile tool, thread hand-off benchmark

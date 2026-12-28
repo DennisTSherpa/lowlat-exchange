@@ -15,9 +15,6 @@
 // With cores given, the two threads are pinned to them (Linux only). Pin to
 // two different physical cores for stable numbers.
 
-#include <pthread.h>
-#include <sched.h>
-
 #include <algorithm>
 #include <chrono>
 #include <condition_variable>
@@ -29,6 +26,7 @@
 #include <thread>
 #include <vector>
 
+#include "exchange/cpu.hpp"
 #include "exchange/spsc_queue.hpp"
 
 using Clock = std::chrono::steady_clock;
@@ -116,11 +114,7 @@ using LockFree = exchange::SpscQueue<std::uint64_t, kCapacity>;
 int g_core_a = -1, g_core_b = -1;
 
 void pin_to_core(int core) {
-    if (core < 0) return;
-    cpu_set_t set;
-    CPU_ZERO(&set);
-    CPU_SET(core, &set);
-    if (pthread_setaffinity_np(pthread_self(), sizeof(set), &set) != 0)
+    if (!exchange::pin_this_thread(core))
         std::fprintf(stderr, "warning: could not pin to core %d\n", core);
 }
 

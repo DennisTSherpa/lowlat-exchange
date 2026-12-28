@@ -18,9 +18,43 @@ cmake --build build
 # the same, with both sides busy-polling
 ./build/exchange_server --busy-poll 9000
 ./build/load_client --busy-poll 9000 200000
+
+# engine on its own thread, threads pinned; latency, then pipelined throughput
+./build/exchange_server --engine-thread --pin-network 1 --pin-engine 2 9000
+./build/load_client --busy-poll --pin 3 9000 100000
+./build/load_client --busy-poll --pin 3 --window 64 9000 1000000
 ```
 
 The workload is fixed by a random seed (see `cpp/bench/workload.hpp`). It is about 70% new limit orders within ±50 ticks of a mid price and 30% cancels of recent orders. Roughly half the orders trade.
+
+## Engine thread behind the TCP server (improvement, 2026-12-28)
+
+**What changed:** `exchange_server --engine-thread` splits the server into a network thread and an engine thread joined by two lock-free `SpscQueue`s. The network thread busy-polls the socket, reads up to 4 KB per `read()`, and sends all ready responses with one `write()`. Optional CPU pinning for every thread (`--pin-network`, `--pin-engine`, `load_client --pin`). `load_client --window N` sends N requests in one write before reading the responses, and reports throughput.
+
+**Method:** 4-vCPU shared cloud VM, loopback, client busy-polling in every row. Latency: 100,000 requests one at a time, 5 runs, range shown. Throughput: 1,000,000 requests in windows of 64, 3 runs. Pinned rows use network thread core 1, engine core 2, client core 3. The "before" row is the previous commit's binaries, run alternately with the new ones.
+
+| Server | p50 | p99 | p99.9 |
+|--------|-----|-----|-------|
+| busy-poll, one thread (before) | 2.5-5.2 µs | 3.5-16 µs | 24-66 µs |
+| busy-poll, one thread, pinned | 5.1-6.3 µs | 6.6-18 µs | 26-42 µs |
+| engine thread | 2.9-5.8 µs | 4.2-17 µs | 28-38 µs |
+| engine thread, pinned | 5.5-6.0 µs | 9.7-21 µs | 30-57 µs |
+
+| Server, window 64 | throughput |
+|-------------------|------------|
+| busy-poll, one thread | 0.37-0.57 M requests/s |
+| engine thread | 4.3-5.5 M requests/s |
+| engine thread, pinned | 3.2-6.2 M requests/s |
+| engine thread, window 2 (almost no pipelining) | 0.40-0.54 M requests/s |
+
+The max was VM noise in every row (0.1-3 ms).
+
+### What these numbers say
+
+- **No latency win for one request at a time.** The median moves between ~2.5 µs and ~5-6 µs from run to run in every mode (it depends on where the VM places the threads), and within each band the engine thread is equal or ~0.5 µs slower: each request now makes two extra core-to-core hops (~300 ns each, see the queue numbers below). The kernel's loopback path still dominates.
+- **Throughput goes up ~12x with pipelining.** The honest reason: most of it is batching system calls. With a window of 64 the network thread usually gets many requests from one `read()` and answers them with one `write()`, while the single-thread server still makes one `read()` and one `write()` per request. With a window of 2 the engine thread is no faster than one thread. A single-thread server that batched its reads would close much of the gap; what the second thread adds is that matching and socket work overlap, and the engine core never runs kernel code.
+- **Pinning gave no clear improvement here.** With three spinning threads (client, network, engine) on a 4-vCPU VM, the virtual cores share physical cores with each other and with other tenants. On a dedicated machine with isolated cores (`isolcpus`) pinning normally matters much more.
+- **Cost:** the engine-thread server keeps two cores at 100%.
 
 ## Lock-free SPSC queue (improvement, 2026-12-25)
 

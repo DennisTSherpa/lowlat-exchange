@@ -1,9 +1,12 @@
 #include "exchange/tcp.hpp"
 
+#include "exchange/cpu.hpp"
+
 #include <gtest/gtest.h>
 
 #include <thread>
 #include <utility>
+#include <vector>
 
 namespace exchange {
 namespace {
@@ -102,6 +105,95 @@ TEST(Tcp, BusyPollMatchesDirectCalls) {
     server_thread.join();
     EXPECT_EQ(handled, 2000u);
     EXPECT_EQ(served.book().order_count(), direct.book().order_count());
+}
+
+// Engine on its own thread, fed through the lock-free queues: same answers
+// as calling the engine directly, one request at a time.
+TEST(Tcp, EngineThreadMatchesDirectCalls) {
+    MatchingEngine served;
+    MatchingEngine direct;
+    ServerOptions options;
+    options.engine_thread = true;
+    TcpServer server(0, options);
+    std::size_t handled = 0;
+    std::thread server_thread([&] { handled = server.serve_one_client(served); });
+
+    {
+        TcpClient client("127.0.0.1", server.port(), true);
+        for (OrderId id = 1; id <= 2000; ++id) {
+            Side side = id % 2 == 0 ? Side::Buy : Side::Sell;
+            Price price = 100 + static_cast<Price>(id % 7) - 3;
+            Event request = id % 5 == 0 ? cancel(id - 3) : limit(id, side, price, 1 + id % 4);
+            ASSERT_EQ(client.send(request), handle_request(direct, request)) << "request " << id;
+        }
+    }
+
+    server_thread.join();
+    EXPECT_EQ(handled, 2000u);
+    EXPECT_EQ(served.book().order_count(), direct.book().order_count());
+    EXPECT_EQ(served.book().best_bid(), direct.book().best_bid());
+    EXPECT_EQ(served.book().best_ask(), direct.book().best_ask());
+}
+
+// Pipelined: the client sends batches of requests (more than the queue holds,
+// so the queues fill up and wrap around) before reading any responses. They
+// must come back complete and in order. Also serves two clients in a row.
+TEST(Tcp, EngineThreadPipelinedBatches) {
+    MatchingEngine served;
+    MatchingEngine direct;
+    ServerOptions options;
+    options.engine_thread = true;
+    TcpServer server(0, options);
+    std::size_t handled_first = 0, handled_second = 0;
+    std::thread server_thread([&] {
+        handled_first = server.serve_one_client(served);
+        handled_second = server.serve_one_client(served);
+    });
+
+    OrderId next_id = 1;
+    for (int connection = 0; connection < 2; ++connection) {
+        TcpClient client("127.0.0.1", server.port(), true);
+        for (int batch = 0; batch < 5; ++batch) {
+            std::vector<Event> sent;
+            std::vector<wire::Response> expected;
+            for (int i = 0; i < 1500; ++i, ++next_id) {
+                OrderId id = next_id;
+                Side side = id % 2 == 0 ? Side::Buy : Side::Sell;
+                Price price = 100 + static_cast<Price>(id % 9) - 4;
+                Event request = id % 4 == 0 ? cancel(id - 2) : limit(id, side, price, 1 + id % 3);
+                expected.push_back(handle_request(direct, request));
+                sent.push_back(request);
+            }
+            // First connection: one write per request. Second: one write per batch.
+            std::vector<wire::Response> got(sent.size());
+            if (connection == 0) {
+                for (const Event& request : sent) client.send_only(request);
+                for (auto& response : got) response = client.receive();
+            } else {
+                client.send_batch(sent.data(), sent.size());
+                client.receive_batch(got.data(), got.size());
+            }
+            for (std::size_t i = 0; i < expected.size(); ++i) {
+                ASSERT_EQ(got[i], expected[i]) << "batch " << batch << " response " << i;
+            }
+        }
+    }
+
+    server_thread.join();
+    EXPECT_EQ(handled_first, 7500u);
+    EXPECT_EQ(handled_second, 7500u);
+    EXPECT_EQ(served.book().order_count(), direct.book().order_count());
+}
+
+// Runs on its own thread: a pinned thread stays pinned, and threads it
+// starts inherit the pin, so pinning the test runner's main thread would
+// squeeze every later test onto one core.
+TEST(Cpu, PinThisThread) {
+    std::thread([] {
+        EXPECT_TRUE(pin_this_thread(-1));  // "don't pin" always works
+        EXPECT_TRUE(pin_this_thread(0));   // every machine has core 0
+        EXPECT_FALSE(pin_this_thread(100000));
+    }).join();
 }
 
 }  // namespace
