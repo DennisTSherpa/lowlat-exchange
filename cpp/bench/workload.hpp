@@ -15,11 +15,14 @@ struct Action {
 
 // Builds a fixed, repeatable stream of actions (same seed, same stream),
 // so benchmark runs on different machines measure the same work.
-// Prices sit in a 100-tick band around a mid price, and about 30% of
-// actions cancel a recent order, which keeps the book a realistic size.
-inline std::vector<Action> make_workload(std::size_t count, std::uint32_t seed = 42) {
+// Prices sit within `half_band` ticks of a mid price (default 50, a dense
+// book), and about 30% of actions cancel a recent order, which keeps the
+// book a realistic size. A wide band (say 20,000) gives a sparse book with
+// big gaps between price levels.
+inline std::vector<Action> make_workload(std::size_t count, std::uint32_t seed = 42,
+                                         Price half_band = 50) {
     std::mt19937 rng(seed);
-    std::uniform_int_distribution<Price> offset(-50, 50);
+    std::uniform_int_distribution<Price> offset(-half_band, half_band);
     std::uniform_int_distribution<Quantity> quantity(1, 100);
     std::uniform_int_distribution<int> percent(0, 99);
 

@@ -2,7 +2,9 @@
 // percentiles. In trading, the slow outliers (p99, p99.9) matter more than
 // the average, because the one slow order is the one that misses the trade.
 //
-// Usage: ./latency [number_of_actions]
+// Usage: ./latency [number_of_actions] [half_band]
+//   half_band: prices are within this many ticks of the mid (default 50).
+//   A wide band such as 20000 makes a sparse book with big price gaps.
 
 #include <algorithm>
 #include <chrono>
@@ -67,7 +69,8 @@ long long clock_overhead_ns() {
 
 int main(int argc, char** argv) {
     std::size_t count = argc > 1 ? std::strtoull(argv[1], nullptr, 10) : 1'000'000;
-    const auto actions = bench::make_workload(count);
+    const Price half_band = argc > 2 ? std::strtoll(argv[2], nullptr, 10) : 50;
+    const auto actions = bench::make_workload(count, 42, half_band);
 
     OrderBook book;
     std::vector<long long> nanos;
@@ -94,6 +97,7 @@ int main(int argc, char** argv) {
     const std::size_t allocations = g_allocations - allocations_before;
 
     std::sort(nanos.begin(), nanos.end());
+    std::printf("price band: mid +/- %lld ticks\n", static_cast<long long>(half_band));
     std::printf("actions: %zu  trades: %zu  resting at end: %zu\n", actions.size(), trades,
                 book.order_count());
     std::printf("heap allocations during the run: %zu (%.2f per action)\n", allocations,

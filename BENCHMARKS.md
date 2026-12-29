@@ -8,6 +8,7 @@ All numbers come from the commands below, so anyone can rerun them. Latency numb
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
 cmake --build build
 ./build/latency            # per-operation latency percentiles, 1,000,000 actions
+./build/latency 1000000 20000   # same, sparse book: prices spread over mid +/- 20,000 ticks
 ./build/order_book_bench   # Google Benchmark throughput
 ./build/queue_latency 1000000 1 2   # thread hand-off, threads pinned to cores 1 and 2
 
@@ -26,6 +27,33 @@ cmake --build build
 ```
 
 The workload is fixed by a random seed (see `cpp/bench/workload.hpp`). It is about 70% new limit orders within ±50 ticks of a mid price and 30% cancels of recent orders. Roughly half the orders trade.
+
+## Bitmap for the best-price search (improvement, 2026-12-29)
+
+**What changed:** when the best level of a side empties, the [`PriceLadder`](cpp/include/exchange/price_ladder.hpp) used to step one tick at a time until it found a non-empty level. In a sparse book (big gaps between prices) that is thousands of steps. Now the ladder also keeps a bitmap: one bit per price tick, set while that level holds orders. To find the next level it masks off the bits on the wrong side in the current 64-bit word, then moves word by word until a word is not zero, and `std::countr_zero` / `std::countl_zero` (one CPU instruction each) give the exact tick. Empty prices are skipped 64 at a time. The depth walk (`for_each_level`) uses the same search. The bitmap is 1/64 the size of the levels array (512 bytes for the starting 4,096-tick window) and is rebuilt when the window grows.
+
+**New workload knob:** `./build/latency <actions> <half_band>` and `BM_MixedWorkload/<half_band>` draw prices from mid ± `half_band` ticks. 50 (the default) is the dense book used in every earlier entry; 5,000 and 20,000 give sparse books.
+
+**Same method as before** (4-vCPU shared cloud VM, 1,000,000 actions, `taskset -c 2`, old and new binaries run alternately five times, middle value of each column):
+
+| Book | Version | p50 | p90 | p99 | p99.9 |
+|------|---------|-----|-----|-----|-------|
+| dense (± 50) | tick-by-tick walk (before) | 61 ns | 109 ns | 234 ns | 1172 ns |
+| dense (± 50) | **bitmap (after)** | **55 ns** | **97 ns** | **226 ns** | **1103 ns** |
+| sparse (± 5,000) | tick-by-tick walk (before) | 50 ns | 287 ns | 998 ns | 1567 ns |
+| sparse (± 5,000) | **bitmap (after)** | **52 ns** | **104 ns** | **234 ns** | **1048 ns** |
+| sparse (± 20,000) | tick-by-tick walk (before) | 64 ns | 1000 ns | 4850 ns | 8678 ns |
+| sparse (± 20,000) | **bitmap (after)** | **65 ns** | **151 ns** | **343 ns** | **1296 ns** |
+
+The max was VM noise in every run (0.06 to 1.6 ms). Today's VM was slower than on 2026-12-24, so the dense numbers are higher than that entry's for both versions.
+
+Throughput (`./build/order_book_bench --benchmark_min_time=0.2s`, same core, alternated, range over the runs): sparse mixed workload (± 20,000) 3.0-3.8 → 14.6-17.1 million actions/s (about 4x); dense mixed workload 24.3-27.8 before vs 26.5-29.4 after (within noise).
+
+### What these numbers say
+
+- **The dense book is unchanged** within noise: there the next level is a tick or two away either way, and setting/clearing a bit costs about nothing.
+- **The sparse book's tail fell ~14x at p99** (4.85 µs → 0.34 µs at ± 20,000). The old walk's cost grew with the size of the gap; the bitmap's grows with the gap divided by 64.
+- **Worst case is still linear**, just 64x smaller: two orders 4 million ticks apart means scanning ~65,000 words. A second, smaller bitmap (one bit per word) would make that ~1,000 steps; not needed for any workload here, so kept simple.
 
 ## Engine thread behind the TCP server (improvement, 2026-12-28)
 
@@ -102,7 +130,7 @@ Throughput (`./build/order_book_bench --benchmark_min_time=0.2s`, same core, alt
 
 - **The book now makes no heap allocations while trading**, measured over a million actions (from 1.63 per action at the start of this series). The ~22 ns clock read is included in every sample, so the book's own median is about 25 ns.
 - **p50 improved ~23%, the tail less (~7-15%).** Finding a level is now one array index instead of a tree walk, which helps every order. The remaining slow cases are mostly cache misses into the 32 MB id index and order pool.
-- **Trade-off: sparse books.** If the best level empties and the next order is far away, the walk steps over every empty tick in between (the randomized test checks 60,000-tick gaps for correctness). Near the market levels are dense, so in this workload the walk is a step or two. A real fix for sparse books would be a bitmap of non-empty levels, kept as an idea for later.
+- **Trade-off: sparse books.** If the best level empties and the next order is far away, the walk steps over every empty tick in between (the randomized test checks 60,000-tick gaps for correctness). Near the market levels are dense, so in this workload the walk is a step or two. A real fix for sparse books would be a bitmap of non-empty levels (done on 2026-12-29, see above).
 - **Trade-off: memory.** 4,096 levels × 8 bytes × 2 sides = 64 KB up front, more if prices spread out.
 - **Use the `--benchmark_min_time` flag.** Each benchmark iteration builds a fresh book (32 MB id index) with the timer paused. A faster book means more iterations, so with the default time setting the run can take many minutes of untimed setup.
 

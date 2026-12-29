@@ -34,8 +34,10 @@ void BM_AddNonCrossing(benchmark::State& state) {
 BENCHMARK(BM_AddNonCrossing);
 
 // A realistic mix of adds that rest, adds that trade, and cancels.
+// The argument is the price band (mid +/- ticks): 50 is a dense book,
+// 20000 a sparse one with big gaps between price levels.
 void BM_MixedWorkload(benchmark::State& state) {
-    const auto actions = make_workload(100'000);
+    const auto actions = make_workload(100'000, 42, state.range(0));
     for (auto _ : state) {
         // Building and destroying the book is not what we're measuring,
         // so both happen with the timer paused.
@@ -60,7 +62,7 @@ void BM_MixedWorkload(benchmark::State& state) {
     }
     state.SetItemsProcessed(state.iterations() * std::int64_t(actions.size()));
 }
-BENCHMARK(BM_MixedWorkload)->Unit(benchmark::kMillisecond);
+BENCHMARK(BM_MixedWorkload)->Arg(50)->Arg(20'000)->Unit(benchmark::kMillisecond);
 
 }  // namespace
 }  // namespace exchange::bench
