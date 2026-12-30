@@ -80,8 +80,9 @@ void set_non_blocking(int fd) {
 }  // namespace
 
 wire::Response handle_request(MatchingEngine& engine, const Event& request,
-                              std::vector<Trade>& trades) {
+                              std::vector<Trade>& trades, feed::UpdateBuilder* updates) {
     const OrderId id = request.order.id;
+    if (updates != nullptr) updates->begin(engine.book(), request);
 
     // Bytes from the network can hold anything. Reject unknown message
     // types or sides before they reach the engine.
@@ -101,6 +102,7 @@ wire::Response handle_request(MatchingEngine& engine, const Event& request,
     // a replay sees exactly what the server saw. Invalid requests change nothing.
     trades.clear();  // keeps its memory, so no allocation after warm-up
     engine.process(request, trades);
+    if (updates != nullptr) updates->finish(engine.book(), request, trades);
     for (const Trade& trade : trades) {
         response.filled_quantity += trade.quantity;
         response.trade_count += 1;
@@ -109,6 +111,9 @@ wire::Response handle_request(MatchingEngine& engine, const Event& request,
 }
 
 TcpServer::TcpServer(std::uint16_t port, const ServerOptions& options) : options_(options) {
+    // One feed for the server's whole life, so sequence numbers keep counting
+    // up across clients.
+    if (options.feed_port != 0) feed_ = std::make_unique<feed::FeedPublisher>(options.feed_port);
     listen_fd_ = ::socket(AF_INET, SOCK_STREAM, 0);
     if (listen_fd_ < 0) fail("socket");
 
@@ -163,8 +168,11 @@ std::size_t TcpServer::serve_on_this_thread(int client, MatchingEngine& engine) 
     wire::RequestBytes request{};
     std::vector<Trade> trades;
     trades.reserve(64);
+    feed::UpdateBuilder updates;
     while (read_exact(client, request.data(), request.size())) {
-        wire::Response response = handle_request(engine, wire::decode_request(request), trades);
+        wire::Response response = handle_request(engine, wire::decode_request(request), trades,
+                                                 feed_ ? &updates : nullptr);
+        if (feed_) feed_->publish(updates.messages());
         wire::ResponseBytes reply = wire::encode(response);
         write_exact(client, reply.data(), reply.size());
         ++handled;
@@ -186,12 +194,20 @@ std::size_t TcpServer::serve_with_engine_thread(int client, MatchingEngine& engi
             if (!pin_this_thread(options_.engine_core)) throw std::runtime_error("could not pin engine thread");
             std::vector<Trade> trades;
             trades.reserve(64);
+            feed::UpdateBuilder updates;
             Event request{};
             while (!stop.load(std::memory_order_relaxed)) {
-                if (!requests->try_pop(request)) continue;  // spin until a request arrives
-                wire::Response response = handle_request(engine, request, trades);
+                if (!requests->try_pop(request)) {
+                    // Out of requests: send the feed messages collected so far.
+                    if (feed_) feed_->flush();
+                    continue;  // spin until a request arrives
+                }
+                wire::Response response = handle_request(engine, request, trades,
+                                                         feed_ ? &updates : nullptr);
+                if (feed_) feed_->add(updates.messages());
                 while (!responses->try_push(response)) {}   // spin if the network thread is behind
             }
+            if (feed_) feed_->flush();
         } catch (...) {
             engine_error = std::current_exception();
             stop.store(true);

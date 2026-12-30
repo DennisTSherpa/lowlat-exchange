@@ -54,6 +54,7 @@ void OrderBook::match(Order& incoming, PriceLadder& opposite, Crosses crosses,
         trades.push_back(Trade{resting.id, incoming.id, resting.price, filled});
         incoming.quantity -= filled;
         resting.quantity -= filled;
+        level.total -= filled;
 
         if (resting.quantity == 0) {
             locations_.erase(resting.id);
@@ -134,10 +135,12 @@ void OrderBook::push_back(Level& level, Slot slot) {
         pool_[level.tail].next = slot;
     }
     level.tail = slot;
+    level.total += pool_[slot].order.quantity;
 }
 
 void OrderBook::unlink(Level& level, Slot slot) {
     Node& node = pool_[slot];
+    level.total -= node.order.quantity;  // 0 for an order that just filled
     if (node.prev == kNone) {
         level.head = node.next;
     } else {
@@ -150,13 +153,7 @@ void OrderBook::unlink(Level& level, Slot slot) {
     }
 }
 
-Quantity OrderBook::level_total(const Level& level) const {
-    Quantity total = 0;
-    for (Slot s = level.head; s != kNone; s = pool_[s].next) {
-        total += pool_[s].order.quantity;
-    }
-    return total;
-}
+Quantity OrderBook::level_total(const Level& level) const { return level.total; }
 
 std::optional<Price> OrderBook::best_bid() const {
     if (bids_.empty()) return std::nullopt;

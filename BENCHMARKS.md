@@ -24,9 +24,47 @@ cmake --build build
 ./build/exchange_server --engine-thread --pin-network 1 --pin-engine 2 9000
 ./build/load_client --busy-poll --pin 3 9000 100000
 ./build/load_client --busy-poll --pin 3 --window 64 9000 1000000
+
+# market-data feed: server publishes book changes over UDP, feed_client rebuilds the book
+./build/exchange_server --engine-thread --feed 9100 9000
+./build/feed_client --buffer 8388608 9100    # start before the load client; stops 1 s after the feed goes quiet
+./build/load_client --busy-poll --window 64 9000 1000000
 ```
 
 The workload is fixed by a random seed (see `cpp/bench/workload.hpp`). It is about 70% new limit orders within ±50 ticks of a mid price and 30% cancels of recent orders. Roughly half the orders trade.
+
+## Market-data feed over UDP (improvement, 2026-12-30)
+
+**What changed:** `exchange_server --feed PORT` publishes every change to the book as UDP packets to `127.0.0.1:PORT` ([`market_data.hpp`](cpp/include/exchange/market_data.hpp)). Two 14-byte message types: **level update** (side, price, new total quantity; 0 = level gone) and **trade** (aggressor side, price, quantity). A packet is a 10-byte header (sequence number of its first message, message count) plus up to 99 messages, under 1,400 bytes. New `feed_client` listens, rebuilds the book from the feed alone, and reports sequence gaps. The server can't be slowed by a listener: sends are non-blocking and a packet the kernel refuses is dropped and counted.
+
+**Two fixes the first version needed** (engine-thread server, pipelined `load_client --window 64`, 1,000,000 requests, 4-vCPU VM, 3 runs each):
+
+| Version | Packets sent | Throughput |
+|---------|--------------|------------|
+| no feed | - | 3.8-4.6 M requests/s |
+| feed, one packet per request, level totals summed by walking the queue | 760,773 | 0.16-0.20 M/s |
+| + packets filled until the engine runs out of requests | 22,620 | 0.23-0.26 M/s |
+| one packet per request, + running total kept per level | 760,773 | 0.63-0.65 M/s |
+| **both** | **~22,600** | **3.6-4.1 M/s** |
+
+- **Level totals:** a level update needs the total quantity at a price. `OrderBook::level_total` used to add up every order in the level's queue. In this workload levels hold hundreds of orders by the end, so each update cost a long walk through the order pool. Each `Level` now keeps `total`, updated when an order rests, fills or is cancelled. The matching engine's own latency is unchanged (`./build/latency`, alternated 5x, `taskset -c 2`: p50 66-67 ns before and after, p99 197-202 vs 198-211 ns). This also makes `depth()` (the web view's ladder) constant time per level.
+- **Batching:** each `sendto()` is a system call (~1-2 µs), 20-40x the cost of matching an order. `FeedPublisher::add` collects messages and only sends when a packet is full or `flush()` is called. The engine thread flushes whenever its request queue is empty, so a lone request still goes out at once, and a burst goes out as full packets (~68 messages per packet here instead of ~2).
+
+**Latency with the feed on** (one request at a time, `load_client --busy-poll`, 100,000 requests, 5 runs, range of p50):
+
+| Server | Feed off | Feed on |
+|--------|----------|---------|
+| single thread, busy-poll (pinned: server 1, client 2, listener 3) | 6.1-6.4 µs | 6.3-7.9 µs |
+| engine thread | 6.9-7.2 µs | 6.6-6.9 µs |
+
+The single-thread server sends the packet before the response, so the client waits for the extra system call (~1.5 µs). The engine thread sends its packet after pushing the response, so it costs the client nothing.
+
+**Packet loss:** in 12 pipelined runs, one run with the kernel's default 208 KB receive buffer lost 2 packets (670 messages); `feed_client` reported the gaps and marked its book stale. With `--buffer 8388608` (the kernel capped it at 4 MB here) no run lost anything. Every one-at-a-time run delivered every packet, and the rebuilt book matched.
+
+### What these numbers say
+
+- **Measure the whole path.** The feed's own code was cheap; the slowdown came from a helper (`level_total`) that had been fine while only the web view called it.
+- **UDP is the right tool for a feed, but loss is real** even on one machine, as soon as the listener falls behind. Sequence numbers make loss visible. Sending totals (not changes) means a lost level heals the next time it changes; a real feed would also offer a snapshot to resync, which is a later step.
 
 ## Bitmap for the best-price search (improvement, 2026-12-29)
 
@@ -113,7 +151,7 @@ The max was VM noise for every queue (0.1-2 ms).
 
 - **Best price:** remembered in a variable. When the best level empties, step one tick at a time away from the market to the next non-empty level. A count of non-empty levels says when the side is empty, so the walk always finds one.
 - **Window:** the array starts at 4,096 ticks per side, centred on the first order's price. A price outside it doubles the array towards that price (copying the old levels across), or, if the side is empty, just moves the window. Both are rare after warm-up.
-- **Price band:** a price more than 4,194,304 ticks (`kMaxLevels`, at most 32 MB per side) from its side's window is ignored, like a zero-quantity order. Real venues reject far-away prices too.
+- **Price band:** a price more than 4,194,304 ticks (`kMaxLevels`, at most 48 MB per side) from its side's window is ignored, like a zero-quantity order. Real venues reject far-away prices too.
 
 **Same method as before** (4-vCPU shared cloud VM, 1,000,000 actions, `taskset -c 2`, old and new binaries run alternately five times, middle value of each column). Today's VM was faster than yesterday's, so both versions were rerun side by side:
 

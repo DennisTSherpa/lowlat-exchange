@@ -39,6 +39,7 @@ ctest --test-dir build --output-on-failure
 ./build/load_client 9000 200000
 # add --busy-poll to both commands to spin instead of sleeping (faster, uses a full core each)
 # or: exchange_server --engine-thread 9000 and load_client --busy-poll --window 64 9000 1000000
+# market data: add --feed 9100 to exchange_server, and run ./build/feed_client 9100 in a third terminal
 ```
 
 GoogleTest, Google Benchmark and pybind11 are downloaded automatically the first time you run CMake.
@@ -145,6 +146,22 @@ With `exchange_server --engine-thread` the server uses two threads joined by two
 
 **Result, honestly:** with one request at a time, the extra thread doesn't help: round-trip latency stays ~3-6 µs, the same as the single-thread busy-poll server, because each request now makes two extra core-to-core hops. With pipelining, throughput goes from **~0.4 to ~5 million requests/s** (about 12x). Most of that comes from batching system calls (one read and one write per batch instead of per request), which this design makes natural; the single-thread loop still reads one request per call. Pinning made no clear difference on this 4-vCPU VM ([numbers](BENCHMARKS.md#engine-thread-behind-the-tcp-server-improvement-2026-12-28)).
 
+## Market-data feed over UDP (`--feed`)
+
+```
+load_client ──TCP orders──► exchange_server ──UDP packets──► feed_client (rebuilds the book)
+```
+
+Order entry is private: one client, one TCP connection. Market data is public: everyone watching wants to know what changed in the book. `exchange_server --feed 9100` sends those changes as UDP packets to `127.0.0.1:9100` ([`market_data.hpp`](cpp/include/exchange/market_data.hpp), [`market_data.cpp`](cpp/src/market_data.cpp)).
+
+- **Why UDP:** no connection and no acknowledgements, so one packet can serve any number of listeners and a slow listener can't slow the exchange down. The catch is that packets can be lost.
+- **Two message types, 14 bytes each:** a **level update** gives the new *total* quantity at one price (0 = the level is gone), and a **trade** gives price, quantity and the side of the incoming order. `UpdateBuilder` works out the messages for each request: one trade message per fill, one level update per price that traded, and one for the order's own price if it rested or was cancelled.
+- **Sequence numbers:** every message is numbered 1, 2, 3, ... and each packet starts with the number of its first message and a count. A listener that sees a packet start past the number it expected knows exactly how many messages it missed. [`feed_client`](cpp/tools/feed_client.cpp) counts these gaps and marks its book stale. Because level updates carry totals, a missed level heals the next time it changes.
+- **Batching:** a packet costs one system call (~1-2 µs), far more than matching (~0.05 µs). Messages are collected and sent when a packet is full (99 messages) or when the engine has no more requests waiting. One order at a time still goes out at once; a burst goes out as full packets.
+- **Running level totals:** each price level now keeps the total quantity of its orders, so a level update doesn't have to add up the whole queue. Without this, the feed cut pipelined throughput from ~4.3 to ~0.2 million requests/s.
+
+With the feed on, pipelined throughput is **~3.6-4.1 million requests/s** (vs ~3.8-4.6 off), and one-at-a-time latency with the engine thread is unchanged ([numbers](BENCHMARKS.md#market-data-feed-over-udp-improvement-2026-12-30)). A test checks that the book rebuilt from the feed alone equals the engine's book after every one of 60,000 random requests.
+
 ## Python: simulator and market-making backtest
 
 ```
@@ -230,6 +247,7 @@ browser ──polls /api/state 4× a second──► server.py ──► simulat
 - **Randomized comparison** (limit orders, market orders and cancels) ([`random_compare_test.cpp`](cpp/tests/random_compare_test.cpp)): a slow [reference book](cpp/tests/reference_book.hpp) that just scans a flat list is easy to check by eye. The test sends 100,000 random orders and cancels to both books and checks they agree after every step. If the real book swapped "oldest first" for "newest first", this test would catch it within a few dozen steps.
 - **Replay test** ([`engine_test.cpp`](cpp/tests/engine_test.cpp)) records 20,000 random events, replays them into a fresh engine, and checks that the trades and the final book are identical.
 - **Network tests** ([`tcp_test.cpp`](cpp/tests/tcp_test.cpp)) start a real server on a random local port, talk to it with the client, and check every response and the final book, in every blocking/busy-poll combination. A 2,000-request busy-poll test checks each response against the engine called directly.
+- **Market-data tests** ([`market_data_test.cpp`](cpp/tests/market_data_test.cpp)) check the messages for each kind of request, that requests which change nothing send nothing, packet splitting and duplicates, that a lost packet is reported, and, after every step of 3 x 20,000 random requests, that the book rebuilt from the feed equals the engine's book. Over real sockets, a listener rebuilds the server's book in both server modes.
 - **Price ladder tests** ([`price_ladder_test.cpp`](cpp/tests/price_ladder_test.cpp)) check growth, the price band, the bitmap search at the edges of 64-bit words, and 20,000 random fills and empties over ± 20,000 ticks against a `std::set`.
 - **Queue tests** ([`spsc_queue_test.cpp`](cpp/tests/spsc_queue_test.cpp)) check first-in-first-out order, full and empty, wrap-around, and run a real producer and consumer thread through a tiny queue (2,000,000 numbers in order; 500,000 structs never seen half-written). They also pass under ThreadSanitizer (`-fsanitize=thread`), which reports data races.
 - **Python tests** ([`test_python.py`](python/tests/test_python.py)) check the bindings, that the simulator repeats exactly for a given seed, the market maker's cash, inventory and fee accounting on hand-worked examples, the position limit under latency, and the Sharpe and drawdown formulas.
@@ -238,18 +256,18 @@ browser ──polls /api/state 4× a second──► server.py ──► simulat
 
 ## Performance
 
-See [BENCHMARKS.md](BENCHMARKS.md). On a shared cloud VM, the current median is **~47 ns per operation** (including ~22 ns to read the clock), p99 is **~164 ns**, and the book makes **no heap allocations** while trading. A full round trip over TCP takes **~28 µs** with blocking sockets and **~3-7 µs** with busy-polling, and almost all of that is the operating system, not the matching. Handing a message to another thread through the lock-free queue takes a few hundred nanoseconds. With the engine on its own thread and pipelined requests, one TCP connection carries **~5 million requests/s**.
+See [BENCHMARKS.md](BENCHMARKS.md). On a shared cloud VM, the current median is **~47 ns per operation** (including ~22 ns to read the clock), p99 is **~164 ns**, and the book makes **no heap allocations** while trading. A full round trip over TCP takes **~28 µs** with blocking sockets and **~3-7 µs** with busy-polling, and almost all of that is the operating system, not the matching. Handing a message to another thread through the lock-free queue takes a few hundred nanoseconds. With the engine on its own thread and pipelined requests, one TCP connection carries **~4-5 million requests/s**, and about the same with the UDP market-data feed on.
 
 We report percentiles, not averages. In trading the slow outliers matter most, because the one slow order is the one that misses the trade.
 
 ## Layout
 
 ```
-cpp/include/exchange/   headers (types, order book, event log, matching engine, wire format, TCP, SPSC queue, CPU pinning)
+cpp/include/exchange/   headers (types, order book, event log, matching engine, wire format, TCP, market data, SPSC queue, CPU pinning)
 cpp/src/                implementation
 cpp/tests/              unit tests, reference book, randomized comparison test
 cpp/bench/              Google Benchmark, latency percentile tool, thread hand-off benchmark
-cpp/tools/              exchange_server, load_client, record_session, replay_session
+cpp/tools/              exchange_server, load_client, feed_client, record_session, replay_session
 python/bindings/        pybind11 module exposing the order book
 python/sim/             market simulator
 python/backtest/        market-making strategy, backtest with costs, risk metrics

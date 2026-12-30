@@ -25,7 +25,8 @@ add_library(exchange
   cpp/src/order_book.cpp
   cpp/src/event_log.cpp
   cpp/src/matching_engine.cpp
-  cpp/src/tcp.cpp)
+  cpp/src/tcp.cpp
+  cpp/src/market_data.cpp)
 target_include_directories(exchange PUBLIC cpp/include)
 
 # --- Third-party test and benchmark libraries (downloaded at configure time) --
@@ -50,7 +51,8 @@ add_executable(exchange_tests
   cpp/tests/random_compare_test.cpp
   cpp/tests/engine_test.cpp
   cpp/tests/tcp_test.cpp
-  cpp/tests/spsc_queue_test.cpp)
+  cpp/tests/spsc_queue_test.cpp
+  cpp/tests/market_data_test.cpp)
 find_package(Threads REQUIRED)
 target_link_libraries(exchange_tests PRIVATE exchange GTest::gtest_main Threads::Threads)
 include(GoogleTest)
@@ -78,6 +80,9 @@ target_link_libraries(exchange_server PRIVATE exchange)
 
 add_executable(load_client cpp/tools/load_client.cpp)
 target_link_libraries(load_client PRIVATE exchange)
+
+add_executable(feed_client cpp/tools/feed_client.cpp)
+target_link_libraries(feed_client PRIVATE exchange)
 
 # --- Python module -----------------------------------------------------------
 # Sanitizer builds skip it: a sanitized module can't be loaded by a normal Python.

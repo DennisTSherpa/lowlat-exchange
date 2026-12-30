@@ -1,9 +1,11 @@
 #pragma once
 
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
+#include "exchange/market_data.hpp"
 #include "exchange/matching_engine.hpp"
 #include "exchange/wire.hpp"
 
@@ -34,11 +36,18 @@ namespace exchange {
 // busy-polls both the socket and the response queue, so this mode always
 // uses a non-blocking socket. Requests may be pipelined: the client can send
 // more requests before reading the earlier responses.
+//
+// Market-data feed (feed_port != 0): after each request, the book changes it
+// caused are sent as UDP packets to 127.0.0.1:feed_port (see market_data.hpp).
+// They are sent by whichever thread runs the engine, so in engine-thread mode
+// the engine thread does make system calls: it sends what it has collected
+// whenever it runs out of requests (see FeedPublisher).
 struct ServerOptions {
     bool busy_poll = false;
     bool engine_thread = false;
     int network_core = -1;  // pin the thread that serves the socket (-1: don't pin)
     int engine_core = -1;   // pin the engine thread (engine-thread mode only)
+    std::uint16_t feed_port = 0;  // publish market data to this UDP port (0: no feed)
 };
 
 class TcpServer {
@@ -54,6 +63,9 @@ public:
 
     std::uint16_t port() const { return port_; }
 
+    // The market-data feed, or nullptr if feed_port was 0.
+    const feed::FeedPublisher* feed() const { return feed_.get(); }
+
     // Waits for one client and serves its requests until it disconnects.
     // Returns the number of requests handled.
     std::size_t serve_one_client(MatchingEngine& engine);
@@ -65,14 +77,18 @@ private:
     int listen_fd_ = -1;
     std::uint16_t port_ = 0;
     ServerOptions options_;
+    std::unique_ptr<feed::FeedPublisher> feed_;
 };
 
 // Applies one request to the engine and builds the response. Kept separate
 // from the socket code so it can be tested without a network.
 // `trades` is scratch space for the engine's trades: the server passes the
 // same vector for every request so it is allocated once, not per request.
+// If `updates` is given, it is filled with the feed messages this request
+// produced (empty if it changed nothing).
 wire::Response handle_request(MatchingEngine& engine, const Event& request,
-                              std::vector<Trade>& trades);
+                              std::vector<Trade>& trades,
+                              feed::UpdateBuilder* updates = nullptr);
 
 // Convenience version with its own scratch vector (used by tests).
 inline wire::Response handle_request(MatchingEngine& engine, const Event& request) {

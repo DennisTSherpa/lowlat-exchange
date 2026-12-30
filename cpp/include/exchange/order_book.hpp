@@ -103,6 +103,13 @@ public:
     // True if an order with this id is resting in the book.
     bool has_order(OrderId id) const { return locations_.contains(id); }
 
+    // The resting order with this id (its remaining quantity), if any.
+    std::optional<Order> find_order(OrderId id) const {
+        Slot slot = locations_.find(id);
+        if (slot == kNone) return std::nullopt;
+        return pool_[slot].order;
+    }
+
     // Number of orders currently resting in the book.
     std::size_t order_count() const { return locations_.size(); }
 

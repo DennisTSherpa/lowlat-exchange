@@ -78,6 +78,19 @@ jobs:
           ./build/load_client --busy-poll 9002 50000
           ./build/load_client --busy-poll --window 64 9002 200000
           kill $SERVER_PID
+      - name: Market-data feed end-to-end run (server, feed listener, load client)
+        if: matrix.name == 'Release (GCC)'
+        run: |
+          ./build/exchange_server --engine-thread --feed 9103 9003 &
+          SERVER_PID=$!
+          ./build/feed_client --buffer 8388608 9103 > feed.txt &
+          FEED_PID=$!
+          sleep 1
+          ./build/load_client --busy-poll 9003 50000
+          ./build/load_client --busy-poll --window 64 9003 200000
+          wait $FEED_PID
+          kill $SERVER_PID
+          cat feed.txt
       - name: Python tests
         if: matrix.name != 'Sanitizers (ASan + UBSan)'
         run: PYTHONPATH=build/python python -m unittest discover -s python/tests -v

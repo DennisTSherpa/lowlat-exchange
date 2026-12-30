@@ -32,7 +32,7 @@ namespace exchange {
 //   - A price more than kMaxLevels ticks from the window can't be held. The
 //     book ignores such orders, like a real exchange's price band.
 //
-// The ladder only stores the head and tail of each level's queue. The
+// The ladder only stores the head, tail and total quantity of each level's queue. The
 // order book owns the queues (see order_book.hpp) and tells the ladder when
 // a level becomes non-empty (on_filled) or empty (on_emptied).
 class PriceLadder {
@@ -40,14 +40,17 @@ public:
     using Slot = IdIndex::Slot;
     static constexpr Slot kNone = IdIndex::kNone;
 
-    // Oldest order at this price is head, newest is tail.
+    // Oldest order at this price is head, newest is tail. `total` is the
+    // quantity of all orders at this price, kept up to date by the order book
+    // so reading it (for depth and the market-data feed) doesn't walk the queue.
     struct Level {
         Slot head = kNone;
         Slot tail = kNone;
+        Quantity total = 0;
         bool empty() const { return head == kNone; }
     };
 
-    // 4M levels of 8 bytes = 32 MB per side, at most.
+    // 4M levels of 12 bytes = 48 MB per side, at most.
     static constexpr std::int64_t kMaxLevels = std::int64_t{1} << 22;
     // Keeps base_ +/- kMaxLevels far away from integer overflow.
     static constexpr Price kMaxAbsPrice = std::int64_t{1} << 60;
