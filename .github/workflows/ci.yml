@@ -97,3 +97,6 @@ jobs:
       - name: Market-making backtest
         if: matrix.name == 'Release (GCC)'
         run: PYTHONPATH=build/python python python/backtest/market_maker.py --steps 5000 --seeds 3
+      - name: Paper trading off the UDP feed
+        if: matrix.name == 'Release (GCC)'
+        run: PYTHONPATH=build/python python python/paper/paper_trader.py --steps 3000 --seeds 1

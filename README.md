@@ -48,6 +48,7 @@ GoogleTest, Google Benchmark and pybind11 are downloaded automatically the first
 # Python tests and the market-making backtest
 PYTHONPATH=build/python python3 -m unittest discover -s python/tests -v
 PYTHONPATH=build/python python3 python/backtest/market_maker.py
+PYTHONPATH=build/python python3 python/paper/paper_trader.py   # paper trading off the UDP feed
 
 # live web view, then open http://127.0.0.1:8000
 PYTHONPATH=build/python python3 python/web/server.py
@@ -229,6 +230,35 @@ The search picked the default parameters in both markets, so there was no improv
 
 **Important:** all of this is *simulated* order flow, so it says how the strategy behaves under this model, not whether it would make money on a real market. Real historical data is the next step. Backtest results never guarantee live profits.
 
+## Paper trading off the feed
+
+```
+simulator ──TCP orders──► exchange_server ──UDP feed──► paper_trader.py (virtual quotes, simulated fills)
+```
+
+Paper trading runs a strategy on a live feed without sending a single order. [`paper_trader.py`](python/paper/paper_trader.py) listens to the UDP feed, keeps its own copy of the book ([`feed.py`](python/paper/feed.py) decodes the packets with Python's `struct`), and runs the same market maker as the backtest. Its quotes are **virtual**: they never reach the exchange. Instead, the feed tells it when a real order at its price would have been filled:
+
+- **Queue position:** a new virtual bid at price P joins the back of the queue, behind the quantity the feed shows at P. Sell trades at P use up that quantity first; only what is left fills us. When the level shrinks without a trade (a cancel), we can't tell who left, so we cautiously assume it was someone behind us.
+- **Trade through:** a sell trade below our bid would have hit our bid first, so it fills us, at our price.
+- **Crossing order:** a new ask that appears at or below our bid would have traded with us instead of resting.
+- **Latency:** a quote decision becomes live `latency` later. **Taker fills:** a quote that crosses the book when it goes live trades at once against the levels it crosses and pays the taker fee. **Position limit:** checked when the quote goes live.
+- **What it can't model:** market impact. Our quotes are not in the real book, so nobody reacts to them, and the liquidity our fills would have taken stays there for others.
+
+By default the script starts its own `exchange_server --feed`, sends the simulator's order flow to it over TCP ([`order_entry.py`](python/paper/order_entry.py)), and uses the step number as the clock, so the results can be compared with the backtest on the same seed. `--listen PORT` only listens, with wall-clock time and `--latency-ms`, for a feed someone else is driving. That is the mode a real public feed would plug into later.
+
+Default market maker, fees and 2-step latency, 20,000 steps per run, seeds 1–5 (simulated order flow):
+
+| Market | Backtest net P&L ($) | Paper, re-send quotes every step ($) | Paper, keep queue place ($) |
+|---|---|---|---|
+| calm | 90.2 to 105.7 (avg 98.4) | 104.2 to 119.5 (avg 112.8) | 109.1 to 120.5 (avg 115.0) |
+| fast | 1.8 to 22.4 (avg 13.4) | −3.1 to 23.9 (avg 12.3) | 25.5 to 36.9 (avg 32.1) |
+
+- **The fill model agrees with the backtest in the fast market** when the paper trader behaves like the backtest (cancel and re-send both quotes every step): average $12.3 vs $13.4, each seed within $5. In the calm market paper is about $14 higher, most likely market impact: in the backtest, our resting quotes take incoming orders that would otherwise have hit other traders, which changes the book everyone else sees.
+- **Keeping a quote's place in the queue** while its price doesn't change is worth a lot in the fast market (avg $12.3 → $32.1 on paper). The backtest's market maker re-sends every step, so it always waits at the back. That is a strategy improvement to test next, in the backtest with real orders, before believing the paper number.
+- No packets were lost in any run (about 155,000-160,000 packets each). Each 20,000-step run takes about 7 s, almost all of it Python sending ~100,000 orders over TCP one at a time.
+
+**Paper results are not live results.** The order flow is still simulated, the fills are a model, and with no market impact paper trading usually looks better than reality. Nothing here guarantees live profits.
+
 ## Live web view
 
 ```
@@ -251,6 +281,7 @@ browser ──polls /api/state 4× a second──► server.py ──► simulat
 - **Price ladder tests** ([`price_ladder_test.cpp`](cpp/tests/price_ladder_test.cpp)) check growth, the price band, the bitmap search at the edges of 64-bit words, and 20,000 random fills and empties over ± 20,000 ticks against a `std::set`.
 - **Queue tests** ([`spsc_queue_test.cpp`](cpp/tests/spsc_queue_test.cpp)) check first-in-first-out order, full and empty, wrap-around, and run a real producer and consumer thread through a tiny queue (2,000,000 numbers in order; 500,000 structs never seen half-written). They also pass under ThreadSanitizer (`-fsanitize=thread`), which reports data races.
 - **Python tests** ([`test_python.py`](python/tests/test_python.py)) check the bindings, that the simulator repeats exactly for a given seed, the market maker's cash, inventory and fee accounting on hand-worked examples, the position limit under latency, and the Sharpe and drawdown formulas.
+- **Paper trading tests** ([`test_paper.py`](python/tests/test_paper.py)) check packet decoding, gaps and duplicates, each fill rule on hand-worked examples (queue ahead, cancels, trade through, crossing orders, taker fills, latency, position limit), and run a real server: the book rebuilt from the feed in Python must equal an in-process book fed the same orders.
 - **Web tests** ([`test_web.py`](python/tests/test_web.py)) check the ladder ordering, that the book stays a steady size, order validation, and the real HTTP endpoints.
 - **CI** runs every test with GCC, with Clang, and under AddressSanitizer and UndefinedBehaviorSanitizer, which catch memory bugs.
 
