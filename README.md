@@ -228,6 +228,24 @@ Picking parameters on the same data you report on overstates results. So the scr
 
 The search picked the default parameters in both markets, so there was no improvement to find on this grid. The out-of-sample numbers match the in-sample ones closely, which is what you expect when the test runs come from the same simulator.
 
+### Keeping a quote's place in the queue
+
+The orders at one price fill oldest first, so a quote that has waited longest gets filled first. The default market maker cancels and re-sends both quotes every step, even when the price hasn't changed, so it always goes back to the end of the line. With `keep_queue=True` it leaves a quote alone while its price is unchanged, and only cancels it when the price moves (a partly filled quote keeps its smaller remaining size; a fully filled one is replaced). This is how real market makers quote: every needless cancel throws away queue position.
+
+Table 3 of the script, fees and 2-step latency, unseen seeds 101–110 (the keep-queue parameters were fitted on training seeds 1–5, same grid as above):
+
+| Market, strategy | Net PnL ($) | Fees ($) | Sharpe per 1k steps | Max drawdown ($) | Fills | Turnover ($) | Taker share |
+|---|---|---|---|---|---|---|---|
+| calm: re-send every step (baseline) | 99.18 ± 4.27 | 11.40 | 5.86 | 0.70 | 2,911 | 1,134,621 | 0% |
+| calm: keep queue place | 107.80 ± 4.10 | 11.35 | 6.50 | 0.61 | 3,159 | 1,128,840 | 0% |
+| fast: re-send every step (baseline) | 13.51 ± 3.72 | 6.10 | 0.64 | 3.70 | 1,548 | 570,544 | 3% |
+| fast: keep queue place | 26.48 ± 3.46 | 6.66 | 1.42 | 2.87 | 1,826 | 619,687 | 4% |
+
+- **Queue place is worth about as much as the fees in the fast market:** net P&L roughly doubles ($13.51 → $26.48), Sharpe goes from 0.64 to 1.42 and drawdown falls. In the calm market it adds about 9% ($99.18 → $107.80).
+- The grid fit picked the default half spread 1 and skew 0.1 again in both markets, so the fitted row equals the "keep queue place" row.
+- This confirms the paper-trading result below with real orders in the real book (paper said $12.3 → $32.1 in the fast market; the backtest says $13.5 → $26.5, smaller, as expected when our orders also change the book for everyone else).
+- Caveat: the simulator's traders don't react to how long our quotes rest, and real queues are much longer and more crowded. The gain on a real market would likely be smaller.
+
 **Important:** all of this is *simulated* order flow, so it says how the strategy behaves under this model, not whether it would make money on a real market. Real historical data is the next step. Backtest results never guarantee live profits.
 
 ## Paper trading off the feed
@@ -254,7 +272,7 @@ Default market maker, fees and 2-step latency, 20,000 steps per run, seeds 1–5
 | fast | 1.8 to 22.4 (avg 13.4) | −3.1 to 23.9 (avg 12.3) | 25.5 to 36.9 (avg 32.1) |
 
 - **The fill model agrees with the backtest in the fast market** when the paper trader behaves like the backtest (cancel and re-send both quotes every step): average $12.3 vs $13.4, each seed within $5. In the calm market paper is about $14 higher, most likely market impact: in the backtest, our resting quotes take incoming orders that would otherwise have hit other traders, which changes the book everyone else sees.
-- **Keeping a quote's place in the queue** while its price doesn't change is worth a lot in the fast market (avg $12.3 → $32.1 on paper). The backtest's market maker re-sends every step, so it always waits at the back. That is a strategy improvement to test next, in the backtest with real orders, before believing the paper number.
+- **Keeping a quote's place in the queue** while its price doesn't change is worth a lot in the fast market (avg $12.3 → $32.1 on paper). The backtest now tests this with real orders ([above](#keeping-a-quotes-place-in-the-queue)): $13.5 → $26.5 out of sample, a smaller but still large gain.
 - No packets were lost in any run (about 155,000-160,000 packets each). Each 20,000-step run takes about 7 s, almost all of it Python sending ~100,000 orders over TCP one at a time.
 
 **Paper results are not live results.** The order flow is still simulated, the fills are a model, and with no market impact paper trading usually looks better than reality. Nothing here guarantees live profits.

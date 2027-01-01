@@ -25,6 +25,10 @@ The backtest also charges the costs a real market maker pays:
   * Position limit: checked again when the orders reach the book, so a late
     order can never push the position past max_inventory.
 
+The third table compares two ways of updating quotes: cancel and re-send
+both every step (back of the queue each time), or leave a quote alone while
+its price is unchanged so it keeps its place in the queue.
+
 The second table fits the parameters on training seeds and reports them on
 different (out-of-sample) seeds, next to the default parameters as a baseline.
 This is simulated order flow, not real market data.
@@ -62,6 +66,10 @@ class MarketMakerConfig:
     skew: float = 0.1          # ticks to shift quotes per unit of inventory (0 = no skew)
     maker_fee: float = 0.0     # dollars per share when our resting order is hit
     taker_fee: float = 0.0     # dollars per share when our order trades on arrival
+    # False: cancel and re-send both quotes every step, so they always go to
+    # the back of the queue. True: leave a quote alone while its price is
+    # unchanged, so it keeps its place in the queue (how real traders quote).
+    keep_queue: bool = False
 
 
 # A quote decision: (bid price or None, ask price or None), in ticks.
@@ -142,22 +150,31 @@ class MarketMaker:
         return None
 
     def send_quotes(self, quotes: Quotes, fair_price: float) -> None:
-        """Cancels the old quotes and places the new ones in the book.
+        """Replaces the old quotes with the new ones in the book.
 
         The position limit is checked here, when the orders reach the book,
         not when they were decided: with latency the position may have
         changed in between.
         """
-        for order_id in list(self._my_orders):
+        bid_price, ask_price = quotes
+        limit = self.config.max_inventory
+        wanted = {
+            ex.Side.Buy: bid_price if self.inventory < limit else None,
+            ex.Side.Sell: ask_price if self.inventory > -limit else None,
+        }
+        # First cancel every old order we don't keep, then place the new ones,
+        # so a new bid can never trade against our own old ask.
+        kept = set()
+        for order_id, (side, price, _) in list(self._my_orders.items()):
+            if self.config.keep_queue and price == wanted[side] and self.book.has_order(order_id):
+                kept.add(side)  # same price: keep the order and its place in the queue
+                continue
             if self.book.has_order(order_id):
                 self.book.cancel(order_id)
-        self._my_orders.clear()
-
-        bid_price, ask_price = quotes
-        if bid_price is not None and self.inventory < self.config.max_inventory:
-            self._place(ex.Side.Buy, bid_price, fair_price)
-        if ask_price is not None and self.inventory > -self.config.max_inventory:
-            self._place(ex.Side.Sell, ask_price, fair_price)
+            del self._my_orders[order_id]
+        for side, price in wanted.items():
+            if price is not None and side not in kept:
+                self._place(side, price, fair_price)
 
     def _place(self, side: ex.Side, price: int, fair_price: float) -> None:
         order_id = self.ids.next()
@@ -274,11 +291,11 @@ HEADER = (
 )
 
 
-def fit(steps: int, volatility: float) -> MarketMakerConfig:
+def fit(steps: int, volatility: float, keep_queue: bool = False) -> MarketMakerConfig:
     """Picks the half spread and skew with the best average Sharpe on the TRAINING seeds only."""
     best = None
     for half_spread, skew in itertools.product([1, 2, 3, 4], [0.0, 0.05, 0.1, 0.2]):
-        config = MarketMakerConfig(half_spread=half_spread, skew=skew, **REALISTIC_FEES)
+        config = MarketMakerConfig(half_spread=half_spread, skew=skew, keep_queue=keep_queue, **REALISTIC_FEES)
         score = average(steps, TRAIN_SEEDS, volatility, config, REALISTIC_LATENCY)["sharpe"]
         if best is None or score > best[0]:
             best = (score, config)
@@ -315,6 +332,21 @@ def main() -> None:
         for name, config in [
             ("baseline (half spread 1, skew 0.1)", baseline),
             (f"fitted (half spread {fitted.half_spread:g}, skew {fitted.skew:g})", fitted),
+        ]:
+            m = average(args.steps, TEST_SEEDS, volatility, config, REALISTIC_LATENCY)
+            print(row(f"{market}: {name}", m))
+
+    print(
+        f"\nTable 3: keeping queue place vs re-sending quotes every step, on unseen seeds "
+        f"{TEST_SEEDS.start}-{TEST_SEEDS.stop - 1} (fees + latency; fitted on training seeds only)\n"
+    )
+    print(HEADER.format(first="Market, strategy"))
+    for market, volatility in [("calm", 0.3), ("fast", 0.6)]:
+        fitted = fit(args.steps, volatility, keep_queue=True)
+        for name, config in [
+            ("re-send every step (baseline)", MarketMakerConfig(**REALISTIC_FEES)),
+            ("keep queue place", MarketMakerConfig(keep_queue=True, **REALISTIC_FEES)),
+            (f"keep queue place, fitted (half spread {fitted.half_spread:g}, skew {fitted.skew:g})", fitted),
         ]:
             m = average(args.steps, TEST_SEEDS, volatility, config, REALISTIC_LATENCY)
             print(row(f"{market}: {name}", m))

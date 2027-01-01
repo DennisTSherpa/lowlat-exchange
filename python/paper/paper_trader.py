@@ -71,7 +71,8 @@ class PaperMarketMaker:
     latency: float = 0.0
     # True: leave a quote alone while its price is unchanged, keeping its
     # place in the queue. False: cancel and re-send both quotes every tick
-    # (back of the queue each time), exactly like the backtest's MarketMaker.
+    # (back of the queue each time), like the backtest's MarketMaker with
+    # keep_queue=False.
     keep_queue_position: bool = True
     inventory: int = 0
     cash: int = 0              # ticks

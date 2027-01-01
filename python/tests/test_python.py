@@ -147,6 +147,55 @@ class MarketMakerTest(unittest.TestCase):
         self.assertEqual(book.best_bid(), 90)  # no new bid
         self.assertEqual(book.best_ask(), 102)
 
+    def test_keep_queue_keeps_order_while_price_unchanged(self):
+        book = ex.OrderBook()
+        ids = IdGenerator()
+        book.add_limit(ids.next(), ex.Side.Buy, 90, 100)
+        book.add_limit(ids.next(), ex.Side.Sell, 110, 100)
+        keep = MarketMaker(book, ids, MarketMakerConfig(half_spread=2, size=5, skew=0, keep_queue=True))
+        keep.send_quotes((98, 102), fair_price=100)
+        first_ids = set(keep._my_orders)
+        keep.send_quotes((98, 102), fair_price=100)
+        self.assertEqual(set(keep._my_orders), first_ids)  # same orders, same queue place
+        keep.send_quotes((97, 102), fair_price=100)        # bid moves, ask stays
+        bid_ids = [i for i, (s, _, _) in keep._my_orders.items() if s == ex.Side.Buy]
+        ask_ids = [i for i, (s, _, _) in keep._my_orders.items() if s == ex.Side.Sell]
+        self.assertNotIn(bid_ids[0], first_ids)
+        self.assertIn(ask_ids[0], first_ids)
+        self.assertEqual((book.best_bid(), book.best_ask()), (97, 102))
+        self.assertFalse(book.has_order(min(first_ids)))    # old bid was cancelled
+
+    def test_resend_goes_to_back_of_queue(self):
+        book = ex.OrderBook()
+        ids = IdGenerator()
+        mm = MarketMaker(book, ids, MarketMakerConfig(size=5, skew=0))  # keep_queue off
+        mm.send_quotes((98, 102), fair_price=100)
+        first_ids = set(mm._my_orders)
+        other = ids.next()
+        book.add_limit(other, ex.Side.Buy, 98, 5)  # someone joins behind us
+        mm.send_quotes((98, 102), fair_price=100)
+        self.assertFalse(first_ids & set(mm._my_orders))  # both re-sent
+        # Now the other trader is ahead of us: a sell of 5 fills them, not us.
+        trades = book.add_limit(ids.next(), ex.Side.Sell, 98, 5)
+        self.assertEqual([t.maker_id for t in trades], [other])
+
+    def test_keep_queue_replaces_a_filled_quote(self):
+        book = ex.OrderBook()
+        ids = IdGenerator()
+        mm = MarketMaker(book, ids, MarketMakerConfig(size=5, skew=0, keep_queue=True))
+        mm.send_quotes((98, 102), fair_price=100)
+        mm.on_trades(book.add_limit(ids.next(), ex.Side.Sell, 98, 5), fair_price=100)
+        self.assertEqual(mm.inventory, 5)
+        mm.send_quotes((98, 102), fair_price=100)
+        self.assertEqual(book.depth(ex.Side.Buy, 1), [(98, 5)])  # a fresh bid is back
+
+    def test_keep_queue_backtest_runs_and_repeats(self):
+        config = MarketMakerConfig(keep_queue=True, maker_fee=0.001, taker_fee=0.003)
+        a = run_backtest(2000, SimConfig(seed=5, volatility=0.6), config, 2)
+        b = run_backtest(2000, SimConfig(seed=5, volatility=0.6), config, 2)
+        self.assertEqual(a.pnl_series, b.pnl_series)
+        self.assertLessEqual(a.max_abs_inventory, config.max_inventory)
+
     def test_latency_and_fees_cost_money(self):
         def run(**kwargs):
             latency = kwargs.pop("latency", 0)
